@@ -27,8 +27,11 @@ const STATE_DIR = path.dirname(BASELINE_FILE);
 // ★★★ Notion 里的基线页面标题（★ 认这个标题找到页面 ★）★★★
 const BASELINE_PAGE_TITLE = "🔒 ToDo同步基线（勿删）";
 
-// ★★★ 存基线的 Notion 库（★ 笔记库，★ 有「标题」字段 ★）★★★
-const BASELINE_DB = "1be92bf9-b4d9-82ad-a4ed-073dfd1f8d9d";
+// ★★★ 存基线的 Notion 库 ★★★
+// ★★★ 「笔记」库（★ 和 flomo 基线同一个库 ★）★★★ ★
+const BASELINE_DB = "c6192bf9-b4d9-83b6-8da0-07f518321a0e";
+// ★ ★ title 属性名（★ 千万别写错，★ 错了会报 "is not a property that exists" ★）★★
+const BASELINE_TITLE_PROP = "标题";
 
 // ════════════════════════════════════════════
 // ★ 一、文件版（★ 本机用 ★）
@@ -146,7 +149,9 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
       {
         parent: { type: "data_source_id", data_source_id: dsId },
         properties: {
-          标题: { title: [{ type: "text", text: { content: BASELINE_PAGE_TITLE } }] },
+          [BASELINE_TITLE_PROP]: {
+            title: [{ type: "text", text: { content: BASELINE_PAGE_TITLE } }],
+          },
         },
         children: blocks.slice(0, 80),
       },
@@ -221,6 +226,7 @@ module.exports = {
   STATE_DIR,
   BASELINE_PAGE_TITLE,
   BASELINE_DB,
+  BASELINE_TITLE_PROP,
   readBaseline,
   saveBaseline,
   getBaseline,
