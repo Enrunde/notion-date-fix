@@ -1,0 +1,892 @@
+#!/usr/bin/env node
+/**
+ * ============================================================
+ *  Notion ↔ Microsoft To Do 双向同步 · 主程序
+ * ============================================================
+ *
+ *  用法：
+ *    node 同步主程序.js            → 正常同步
+ *    node 同步主程序.js --干跑      → 只看会发生什么，不实际改
+ *    node 同步主程序.js --只推      → 只 Notion → To Do
+ *    node 同步主程序.js --只拉      → 只 To Do → Notion
+ *
+ *  ★ 输出：★ 中文 HTML 报告（★ 双击即看 ★）★★
+ *  ★ 报告位置：★ D:/Obsidian/同步状态/ToDo同步报告.html ★★
+ */
+
+const fs = require("fs");
+const path = require("path");
+
+const C = require("./SyncCore.js");
+const { TodoClient } = require("./ToDoClient.js");
+const BASE = require("./ToDo基线.js");
+
+/**
+ * ★★ 加载 Notion 客户端 ★★
+ * ★ 本地：★ ../../notion客户端.js（★ 复用现有唯一代码源 ★）★★
+ * ★ 云端：★ ./notion-client.js（★ 云端仓库里的副本 ★）★★
+ * ★ 两个都找不到就报错，★ 不静默失败 ★
+ */
+function loadNotionClient() {
+  const candidates = [
+    path.join(__dirname, "notion-client.js"),        // ★ 云端 / 独立部署 ★
+    path.join(__dirname, "..", "..", "notion客户端.js"), // ★ 本地 ★
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return require(c);
+  }
+  throw new Error(
+    "找不到 Notion 客户端。\n" +
+    "查找过：\n  " + candidates.join("\n  ")
+  );
+}
+const nc = loadNotionClient();
+
+// ════════════════════════════════════════════
+// ★ 配置 ★
+// ════════════════════════════════════════════
+const CONFIG_FILE = path.join(__dirname, "sync-config.json");
+
+function loadConfig() {
+  const def = JSON.parse(JSON.stringify(C.DEFAULT_CONFIG));
+  try {
+    const c = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+    return Object.assign(def, c);
+  } catch (e) {
+    return def;
+  }
+}
+
+/**
+ * ★★ 云端模式：★ 把凭据和基线从环境变量/文件注进来 ★★
+ * ★ 本地跑和云端跑【同一份逻辑】，★ 只是凭据来源不同 ★★
+ */
+function applyCloudEnv(cfg) {
+  // ★ ★ 云端：★ 基线走【环境变量指定的路径】★★
+  // ★ （★ 真源是 Notion 页面，★ 文件只是本地缓存 ★）★★
+  if (CLOUD) {
+    cfg.baselineFile = process.env.TODO_BASELINE_FILE
+      ? path.resolve(process.env.TODO_BASELINE_FILE)
+      : path.join(process.env.RUNNER_TEMP || "/tmp", "ToDo基线.json");
+  }
+  return cfg;
+}
+function saveConfig(cfg) {
+  // ★ 云端不写配置（★ 仓库里的配置是只读的参考 ★）★★
+  if (CLOUD) return;
+  try {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), "utf8");
+  } catch (e) {
+    /* 忽略 */
+  }
+}
+
+const cfg = loadConfig();
+const DRY = process.argv.includes("--干跑") || process.argv.includes("--dry");
+const ONLY_PUSH = process.argv.includes("--只推") || process.argv.includes("--only-push");
+const ONLY_PULL = process.argv.includes("--只拉") || process.argv.includes("--only-pull");
+const CLOUD = process.argv.includes("--云端") || process.argv.includes("--cloud");
+const REPORT = CLOUD
+  ? path.join(process.env.RUNNER_TEMP || "/tmp", "ToDo同步报告.html")
+  : path.join("D:", "Obsidian", "同步状态", "ToDo同步报告.html");
+
+// ════════════════════════════════════════════
+// ★ 日志 ★
+// ════════════════════════════════════════════
+const logLines = [];
+function log(s) {
+  console.log(s);
+  logLines.push(s);
+}
+
+// ════════════════════════════════════════════
+// ★ 报告统计 ★
+// ════════════════════════════════════════════
+const stat = {
+  pushed: [],      // ★ 推到 To Do 的 ★
+  pulled: [],      // ★ 拉回 Notion 的 ★
+  created: [],     // ★ 新建的 ★
+  conflicts: [],   // ★ 冲突 ★
+  skipped: [],     // ★ 跳过的 ★
+  errors: [],      // ★ 出错的 ★
+  matched: 0,      // ★ 配对成功的 ★
+  totalNotion: 0,
+  totalTodo: 0,
+};
+
+// ════════════════════════════════════════════
+// ★ 一、读 Notion 侧 ★
+// ════════════════════════════════════════════
+async function readNotion() {
+  log("【1/4】读取 Notion 任务…");
+  const rows = [];
+  let cursor;
+  const dbId = nc.bareDataSourceId(cfg.notionDataSource.replace("collection://", ""));
+  do {
+    // ★ 用 2022-06-28 版���的 databases/{id}/query ★
+    // ★ （★ 和现有 notion客户端.js 一致，★ 不引入新版本 ★）★★
+    const r = await nc.callApi(
+      "POST",
+      "data_sources/" + dbId + "/query",
+      { page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) },
+      "2025-09-03"
+    );
+    rows.push(...(r.results || []));
+    cursor = r.has_more ? r.next_cursor : null;
+  } while (cursor);
+
+  stat.totalNotion = rows.length;
+  log("  → 共 " + rows.length + " 条");
+
+  // ★ 只保留在同步范围内的状态（★ 默认只同步「未开始」「进行中」★★）
+  // ★ 已完成的任务是历史记录，★ 不同步到 To Do ★
+  const filter = cfg.notionStatusFilter || [];
+  let kept = rows;
+  if (filter.length) {
+    kept = rows.filter((page) => {
+      const st = C.readNotionProp(page.properties || {}, C.FIELD_MAP.status.notion);
+      return filter.indexOf(st) >= 0;
+    });
+    log("  → 范围内（" + filter.join("/") + "）：" + kept.length + " 条");
+    log("  → 跳过（★ 已完成的历史记录 ★）：" + (rows.length - kept.length) + " 条");
+  }
+  return kept;
+}
+
+/** ★ 读一条 Notion 任务的字段（★ 按映射表 ★）★★ */
+function readNotionTask(page) {
+  const p = page.properties || {};
+  const out = {
+    pageId: page.id,
+    title: C.readNotionProp(p, C.FIELD_MAP.title.notion) || "",
+    status: C.readNotionProp(p, C.FIELD_MAP.status.notion) || "",
+    due: C.readNotionProp(p, C.FIELD_MAP.due.notion) || "",
+    importance: C.readNotionProp(p, C.FIELD_MAP.importance.notion) || "",
+    todoId: C.readNotionProp(p, "ToDo ID") || "",
+    lastEdited: page.last_edited_time || "",
+  };
+  // ★ ★★ 提醒 ★★ ★
+  // ★ 「提醒时间」属性优先，★ 没有就退回「日期」的时刻 ★
+  out.reminderRaw = C.readNotionProp(p, C.FIELD_MAP.reminder.notion) || "";
+  out.reminder = C.computeReminder(out.due, out.reminderRaw);
+  return out;
+}
+
+// ════════════════════════════════════════════
+// ★ 二、读 To Do 侧 ★
+// ════════════════════════════════════════════
+async function readTodo() {
+  log("【2/4】读取 To Do 任务…");
+  const client = new TodoClient();
+  await client.ensureToken();
+
+  const list = await client.findList(cfg.todoListName);
+  if (!list) {
+    throw new Error(
+      "找不到 To Do 任务列表（" + (cfg.todoListName || "Tasks") + "）\n" +
+      "请先在 To Do 里建一个列表，★ 或改配置里的 todoListName ★"
+    );
+  }
+  cfg.todoListId = list.id;
+  log("  → 列表：" + list.displayName);
+
+  const tasks = await client.tasks(list.id);
+  stat.totalTodo = tasks.length;
+  log("  → " + tasks.length + " 条");
+  return { client, list, tasks };
+}
+
+// ════════════════════════════════════════════
+// ★ 三、配对（★ 靠 ToDo ID 字段，★ 不用标题 ★）★
+// ════════════════════════════════════════════
+function buildPairs(notionRows, todoTasks) {
+  const byTodoId = new Map();
+  for (const t of todoTasks) byTodoId.set(t.id, t);
+
+  const byTitle = new Map();
+  for (const t of todoTasks) {
+    const k = C.norm(t.title);
+    if (!byTitle.has(k)) byTitle.set(k, []);
+    byTitle.get(k).push(t);
+  }
+
+  const pairs = [];
+  const usedTodo = new Set();
+
+  // ★ 第一轮：★ 有 ToDo ID 的直接配 ★
+  for (const page of notionRows) {
+    const n = readNotionTask(page);
+    if (n.todoId && byTodoId.has(n.todoId)) {
+      pairs.push({ notion: n, todo: byTodoId.get(n.todoId), page });
+      usedTodo.add(n.todoId);
+    }
+  }
+
+  // ★ 第二轮：★ 没 ID 的，★ 按标题找（★ 唯一可能出错的点 ★）★★
+  for (const page of notionRows) {
+    const n = readNotionTask(page);
+    if (n.todoId && byTodoId.has(n.todoId)) continue;
+    if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
+    const cands = byTitle.get(C.norm(n.title)) || [];
+    const free = cands.filter((t) => !usedTodo.has(t.id));
+    if (free.length === 1) {
+      pairs.push({ notion: n, todo: free[0], page, matchedBy: "title" });
+      usedTodo.add(free[0].id);
+    }
+  }
+
+  // ★ 第三轮：★ Notion 有、To Do 没有 → 新建 ★
+  for (const page of notionRows) {
+    const n = readNotionTask(page);
+    if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
+    pairs.push({ notion: n, todo: null, page, isNew: true });
+  }
+
+  // ★ 第四轮：★ To Do 有、Notion 没有 → 拉回新建 ★
+  // ★ ★★ 【★ 关键开关：★ pullUnknownToDo ★】★★
+  // ★ 默认【false】：★ 不把 To Do 里【原本就有】的任务拉进 Notion ★
+  // ★ 原因：★ 用户的 To Do 列表里通常有大量【自己的历史任务】★★
+  // ★       ★ 拉回来会在 Notion 里凭空造一堆页面 ★★
+  // ★ 什么时候才该开 true：★ 你确定 To Do 里多出来的都是 Notion 该有的 ★
+  if (cfg.pullUnknownToDo) {
+    for (const t of todoTasks) {
+      if (usedTodo.has(t.id)) continue;
+      pairs.push({ notion: null, todo: t, isNewFromTodo: true });
+    }
+  } else {
+    const skipped = todoTasks.filter((t) => !usedTodo.has(t.id)).length;
+    if (skipped > 0) {
+      log("  → 跳过（★ To Do 里有、Notion 没有 ★）：" + skipped + " 条");
+      log("    ★ 想把这些也拉进 Notion？★ 改 sync-config.json 的 pullUnknownToDo");
+    }
+  }
+
+  stat.matched = pairs.filter((p) => p.notion && p.todo).length;
+  return pairs;
+}
+
+// ════════════════════════════════════════════
+// ★ 四、字段级三方合并 + 执行 ★
+// ════════════════════════════════════════════
+
+/** ★ 把 Notion 任务转成 To Do 任务的字段 ★ */
+function notionToTodoTask(n) {
+  const t = { title: n.title };
+  const m = C.FIELD_MAP;
+  if (m.status.map[n.status]) t.status = m.status.map[n.status];
+  if (m.importance.map[n.importance]) t.importance = m.importance.map[n.importance];
+
+  // ★ ★ 到期日：★ Graph 只有【日期粒度】★★
+  // ★ ⇒ ★ 设成当天 23:59:59，★ 具体时刻放 reminderDateTime ★★
+  const due = C.toGraphDate(n.due, true);
+  if (due) t.dueDateTime = due;
+
+  // ★ ★★ 提醒：★ ★ 这才是用户真正要的 ★ ★★
+  // ★ Notion 的日期时刻 → To Do 的 reminderDateTime ★
+  // ★ isReminderOn 必须和 reminderDateTime 成对设置 ★
+  if (n.reminder) {
+    t.reminderDateTime = n.reminder;
+    t.isReminderOn = true;
+  }
+
+  return t;
+}
+
+/** ★ 把 To Do 任务转成 Notion 字段 ★ */
+function todoToNotionProps(t) {
+  const props = {};
+  const m = C.FIELD_MAP;
+  const title = t.title || "";
+  props[m.title.notion] = {
+    title: [{ text: { content: title } }],
+  };
+  const st = m.status.mapBack[t.status];
+  if (st) props[m.status.notion] = { status: { name: st } };
+  const imp = m.importance.mapBack[t.importance];
+  if (imp) props[m.importance.notion] = { select: { name: imp } };
+  if (t.dueDateTime && t.dueDateTime.dateTime) {
+    props[m.due.notion] = { date: { start: t.dueDateTime.dateTime } };
+  }
+  props["ToDo ID"] = {
+    rich_text: [{ text: { content: t.id } }],
+  };
+  return props;
+}
+
+/**
+ * ★★ 合并日期与时刻 ★★
+ * ★ To Do 只有日期粒度，★ 所以拉回 Notion 时：
+ * ★   日期用 To Do 的，★ 时刻保留 Notion 原有的 ★
+ * ★ 例：★ To Do 给 "2026-11-09"，★ Notion 原本 "2026-11-08T11:00:00.000+08:00" ★
+ * ★   → 结果 "2026-11-09T11:00:00.000+08:00" ★
+ */
+function mergeDueWithTime(newDay, notionDue) {
+  if (!newDay) return null;
+  const day = String(newDay).slice(0, 10);
+  const m = String(notionDue || "").match(/[T ](\d{2}):(\d{2})/);
+  // ★ ★ Notion 原本是纯日期（★ 或 00:00）★ → ★ 保持纯日期 ★★
+  // ★ ★ 原因：★ 00:00 会让 Notion 显示成 "2026-11-08T00:00:00.000+08:00"，★★
+  // ★ ★        ★ 而用户想要的只是 "2026-11-08" ★★
+  if (!m || (m[1] === "00" && m[2] === "00")) return day;
+  return day + "T" + m[1] + ":" + m[2] + ":00.000+08:00";
+}
+
+/**
+ * ★★ 合并一条配对，★ 决定要改哪边 ★★
+ */
+function mergePair(pair, baseline) {
+  const n = pair.notion;
+  const t = pair.todo;
+  const key = t ? t.id : n.pageId;
+  const base = C.getBaseline(baseline, key);
+
+  const actions = { push: null, pull: null, conflicts: [] };
+  // ★ ★★ 合并后的最终值（★ 写基线要用这个，★ 不是同步前的旧值 ★）★★
+  const final = {};
+
+  const fields = [
+    { name: "title", nVal: n ? n.title : null, tVal: t ? t.title : null },
+    {
+      name: "status",
+      nVal: n ? n.status : null,
+      tVal: t ? (C.FIELD_MAP.status.mapBack[t.status] || null) : null,
+    },
+    {
+      name: "importance",
+      nVal: n ? n.importance : null,
+      tVal: t ? (C.FIELD_MAP.importance.mapBack[t.importance] || null) : null,
+    },
+    {
+      name: "due",
+      // ★ ★ Notion 侧：★ 自带偏移（★ 按偏移解析 ★）★★
+      nVal: n ? C.bjDay(n.due, false) : null,
+      // ★ ★ To Do 侧：★ Graph 返回 UTC（★ 且不带 Z，★ 要补 ★）★★
+      tVal:
+        t && t.dueDateTime ? C.bjDay(t.dueDateTime.dateTime, true) : null,
+      // ★ ★ 日期要按【天】比，★ 不能比时刻 ★
+      // ★ ★ 因为 To Do 的 dueDateTime 只有【日期粒度】★★
+      cmp: "date",
+    },
+  ];
+
+  const pushPatch = {};
+  const pullProps = {};
+
+  for (const f of fields) {
+    const b = base ? base.n && base.n[f.name] : null;
+    const m = C.merge3(
+      b === undefined ? null : b,
+      f.nVal,
+      f.tVal,
+      cfg.conflictStrategy,
+      { n: n ? Date.parse(n.lastEdited || 0) : 0, t: t ? Date.parse(t.lastModifiedDateTime || 0) : 0 },
+      f.cmp
+    );
+    if (m.conflict) {
+      actions.conflicts.push({
+        field: f.name,
+        notion: f.nVal,
+        todo: f.tVal,
+        winner: m.value,
+      });
+    }
+    // ★ ★ 记录这个字段的最终值（★ 写基线用 ★）★★
+    final[f.name] = m.value;
+
+    // ★ 需要改 To Do ★
+    // ★ ★ 日期要按【时刻】判断是否需要改，★ 不能比字符串 ★★
+    const needPush =
+      f.cmp === "date"
+        ? !C.sameDate(f.tVal, m.value)
+        : f.tVal !== m.value;
+    if (m.action === "push" && needPush) {
+      const mm = C.FIELD_MAP[f.name === "title" ? "title" : f.name];
+      if (f.name === "title") pushPatch.title = m.value;
+      else if (f.name === "status" && C.FIELD_MAP.status.map[m.value])
+        pushPatch.status = C.FIELD_MAP.status.map[m.value];
+      else if (f.name === "importance" && C.FIELD_MAP.importance.map[m.value])
+        pushPatch.importance = C.FIELD_MAP.importance.map[m.value];
+      else if (f.name === "due")
+        // ★ ★★ 【★ Graph 的 dueDateTime 只有【日期粒度】★★】★★
+        // ★ 微软官方："POST/PATCH 始终忽略 dueDateTime 的时间部分"★★
+        // ★ ⇒ ★ due 设成当天 23:59:59，★ 具体时刻放 reminderDateTime ★★
+        pushPatch.dueDateTime = m.value
+          ? {
+              dateTime: String(m.value).slice(0, 10) + "T23:59:59",
+              timeZone: "China Standard Time",
+            }
+          : null;
+    }
+    // ★ 需要改 Notion ★
+    // ★ ★ 日期同样按【时刻】判断 ★★
+    const needPull =
+      f.cmp === "date"
+        ? !C.sameDate(f.nVal, m.value)
+        : f.nVal !== m.value;
+    if (m.action === "pull" && needPull) {
+      if (f.name === "title")
+        pullProps[C.FIELD_MAP.title.notion] = {
+          title: [{ text: { content: m.value || "" } }],
+        };
+      else if (f.name === "status")
+        pullProps[C.FIELD_MAP.status.notion] = { status: { name: m.value } };
+      else if (f.name === "importance")
+        pullProps[C.FIELD_MAP.importance.notion] = { select: { name: m.value } };
+      else if (f.name === "due")
+        // ★ ★ 拉回 Notion：★ To Do 只有日期粒度，★ 所以【只改日期，★ 保留 Notion 原有的时刻】★★
+        // ★ 例：★ Notion 原本是 2026-11-08T11:00，★ To Do 说 2026-11-08（同一天）★★
+        // ★     → 不该改（★ sameDate 已判定为同一天，★ 根本不会进这里 ★）★★
+        // ★     → 若 To Do 是 2026-11-09，★ 则只改日期部分，★ 时刻保留 11:00 ★★
+        pullProps[C.FIELD_MAP.due.notion] = {
+          date: {
+            start: mergeDueWithTime(m.value, pair.notion.due),
+          },
+        };
+    }
+  }
+
+  // ════════════════════════════════════════════
+  // ★ ★★ 提醒（★ 这是用户真正要的功能 ★）★★
+  // ════════════════════════════════════════════
+  // ★ ★ 逻辑：★
+  // ★   ① Notion 侧算出提醒时刻（★ 「提醒时间」优先，★ 否则用「日期」的时刻 ★）★★
+  // ★   ② To Do 侧已有提醒 → ★ 保留（★ 用户可能在 To Do 里自己调过 ★）★★
+  // ★   ③ To Do 侧没有提醒 → ★ 按 Notion 的设置 ★
+  // ★ ★ 关键：★ reminderDateTime 和 isReminderOn 必须【成对】设置 ★★
+  if (n && n.reminder) {
+    const tRem = t && t.reminderDateTime ? t.reminderDateTime.dateTime : "";
+    const tRemDay = tRem ? C.bjDay(tRem, true) : "";
+    const nRemDay = C.bjDay(n.reminder.dateTime, false);
+
+    if (!tRem) {
+      // ★ To Do 侧还没有提醒 → ★ 加上 ★
+      pushPatch.reminderDateTime = {
+        dateTime: n.reminder.dateTime,
+        timeZone: n.reminder.timeZone,
+      };
+      pushPatch.isReminderOn = true;
+      final.reminder = nRemDay;
+    } else if (tRemDay !== nRemDay) {
+      // ★ 提醒的【日期】不同 → ★ 改成 Notion 的 ★
+      pushPatch.reminderDateTime = {
+        dateTime: n.reminder.dateTime,
+        timeZone: n.reminder.timeZone,
+      };
+      pushPatch.isReminderOn = true;
+      final.reminder = nRemDay;
+    }
+  } else if (n && !n.reminder && t && t.reminderDateTime) {
+    // ★ Notion 侧没有提醒时刻，★ 但 To Do 侧有 → ★ 不动 ★
+    // ★ （★ 尊重用户在 To Do 里自己设的提醒 ★）★★
+  }
+
+  return { actions, pushPatch, pullProps, key, final };
+}
+
+// ════════════════════════════════════════════
+// ★ ★ 基线读写（★ Notion 优先，★ 保证本地/云端一致 ★）★
+// ════════════════════════════════════════════
+
+/** ★ 把 notion客户端 的 callApi 适配成基线模块要的 api(path, method, body, token) ★ */
+function baselineApi() {
+  return async function api(pathname, method, body) {
+    return nc.callApi(method, pathname, body, "2025-09-03");
+  };
+}
+
+/**
+ * ★ 读基线：★ 优先 Notion，★ 读不到才用文件 ★
+ * ★ ★ 为什么优先 Notion：★ 云端没有本地文件，★ 且两边要一致 ★★
+ */
+async function loadBaselineSmart() {
+  try {
+    const fromNotion = await BASE.loadBaselineFromNotion(
+      baselineApi(),
+      BASE.BASELINE_DB,
+      null
+    );
+    if (fromNotion && Object.keys(fromNotion).length) {
+      log("  → 基线来自 Notion（★ 本地/云端一致 ★）：" + Object.keys(fromNotion).length + " 条");
+      return fromNotion;
+    }
+  } catch (e) {
+    log("  → Notion 基线读取失败，用本地文件");
+  }
+  const fromFile = C.loadBaseline(cfg.baselineFile);
+  log("  → 基线来自本地文件：" + Object.keys(fromFile).length + " 条");
+  return fromFile;
+}
+
+/**
+ * ★ 写基线：★ 文件 + Notion 两边都写 ★
+ */
+async function saveBaselineSmart(baseline) {
+  try {
+    await BASE.saveBaselineToNotion(baseline, baselineApi(), BASE.BASELINE_DB, null);
+    log("  → 基线已写入 Notion（★ 云端能读到 ★）");
+  } catch (e) {
+    log("  → Notion 基线写入失败：" + String(e.message).slice(0, 60));
+  }
+}
+
+// ════════════════════════════════════════════
+// ★ 五、执行同步 ★
+// ════════════════════════════════════════════
+async function runSync(pairs, todoCtx, baseline) {
+  log("【3/4】执行同步…");
+  const { client, list } = todoCtx;
+
+  for (const pair of pairs) {
+    const title = pair.notion
+      ? pair.notion.title
+      : pair.todo
+        ? pair.todo.title
+        : "(无标题)";
+
+    try {
+      // ═══ 情况 A：Notion 有、To Do 没有 → 新建 ═══
+      if (pair.isNew) {
+        if (!ONLY_PULL) {
+          const payload = notionToTodoTask(pair.notion);
+          if (DRY) {
+            stat.created.push({ title, action: "新建（干跑）" });
+          } else {
+            const created = await client.createTask(list.id, payload);
+            // ★ 回写 ToDo ID 到 Notion（★ 下次就能精确配对 ★）★★
+            await nc.updatePage(pair.notion.pageId, {
+              "ToDo ID": { rich_text: [{ text: { content: created.id } }] },
+            });
+            stat.created.push({ title, action: "新建到 To Do" });
+          }
+        }
+        continue;
+      }
+
+      // ═══ 情况 B：To Do 有、Notion 没有 → 拉回新建 ═══
+      if (pair.isNewFromTodo) {
+        if (!ONLY_PUSH && !DRY) {
+          const props = todoToNotionProps(pair.todo);
+          const created = await nc.createPage(
+            nc.bareDataSourceId(cfg.notionDataSource.replace("collection://", "")),
+            props
+          );
+          stat.created.push({ title, action: "从 To Do 拉回 Notion" });
+        } else {
+          stat.created.push({ title, action: "从 To Do 拉回（干跑）" });
+        }
+        continue;
+      }
+
+      // ═══ 情况 C：两边都有 → 字段级合并 ═══
+      const m = mergePair(pair, baseline);
+
+      // ★ 推送到 To Do ★
+      if (!ONLY_PULL && Object.keys(m.pushPatch).length > 0) {
+        if (DRY) {
+          stat.pushed.push({ title, fields: Object.keys(m.pushPatch).join("、") });
+        } else {
+          await client.updateTask(list.id, pair.todo.id, m.pushPatch);
+          stat.pushed.push({
+            title,
+            fields: Object.keys(m.pushPatch).join("、"),
+          });
+        }
+      }
+
+      // ★ 拉回 Notion ★
+      if (!ONLY_PUSH && Object.keys(m.pullProps).length > 0) {
+        if (DRY) {
+          stat.pulled.push({ title, fields: Object.keys(m.pullProps).join("、") });
+        } else {
+          await nc.updatePage(pair.notion.pageId, m.pullProps);
+          stat.pulled.push({
+            title,
+            fields: Object.keys(m.pullProps).join("、"),
+          });
+        }
+      }
+
+      // ★ 记冲突 ★
+      if (m.actions.conflicts.length > 0) {
+        stat.conflicts.push({
+          title,
+          items: m.actions.conflicts,
+        });
+      }
+
+      // ★ 写基线（★ 记录同步【后】的最终状态 ★）★★
+      // ★ ★★ 【★ 关键：★ 必须记【合并后的最终值 m.final】，★★
+      // ★   不是【同步前读到的旧值】★★
+      // ★   否则基线永远慢一拍，★ 下次会误判「对方又改了」→ ★ 反复乱推 ★★
+      if (!DRY) {
+        const final = m.final || {};
+        const nState = {
+          title: m.pullProps.title ? title : pair.notion.title,
+          status: pair.notion.status,
+          importance: pair.notion.importance,
+          due: C.normDate(pair.notion.due),
+        };
+        const tState = {
+          title: pair.todo.title,
+          status: pair.todo.status,
+          importance: pair.todo.importance,
+          due: C.normDate(pair.todo.dueDateTime ? pair.todo.dueDateTime.dateTime : ""),
+        };
+
+        // ★ ★ 用合并结果覆盖成【同步后的最终值】★★
+        // ★ Notion 侧的最终值（★ 拉回时改的是 Notion ★）★★
+        if (final.title !== undefined) nState.title = final.title;
+        if (final.status !== undefined) nState.status = final.status;
+        if (final.importance !== undefined) nState.importance = final.importance;
+        if (final.due !== undefined) nState.due = C.normDate(final.due);
+        // ★ To Do 侧的最终值（★ 推送时改的是 To Do ★）★★
+        if (final.title !== undefined) tState.title = final.title;
+        if (final.status !== undefined)
+          tState.status = C.FIELD_MAP.status.map[final.status] || tState.status;
+        if (final.importance !== undefined)
+          tState.importance = C.FIELD_MAP.importance.map[final.importance] || tState.importance;
+        if (final.due !== undefined) tState.due = C.normDate(final.due);
+
+        C.setBaseline(baseline, m.key, nState, tState, {
+          nT: Date.parse(pair.notion.lastEdited || 0),
+          tT: Date.parse(pair.todo.lastModifiedDateTime || 0),
+        });
+      }
+    } catch (e) {
+      stat.errors.push({ title, msg: String(e.message).slice(0, 160) });
+    }
+  }
+}
+
+// ════════════════════════════════════════════
+// ★ 六、中文 HTML 报告 ★
+// ════════════════════════════════════════════
+function esc(s) {
+  return String(s === null || s === undefined ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function buildReport() {
+  const total =
+    stat.created.length + stat.pushed.length + stat.pulled.length +
+    stat.conflicts.length + stat.errors.length;
+
+  let issues = 0;
+  if (stat.errors.length) issues += stat.errors.length;
+  if (stat.conflicts.length) issues += stat.conflicts.length;
+
+  const items = (arr, renderFn) =>
+    arr.length
+      ? "<ul>" + arr.map(renderFn).join("") + "</ul>"
+      : '<p class="empty">（没有）</p>';
+
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notion ↔ To Do 同步报告</title>
+<style>
+  :root{
+    --bg:#f7f8fa; --card:#fff; --line:#e4e7ec; --text:#1a1d21;
+    --muted:#656d76; --ok:#1a7f4b; --okbg:#e8f6ee;
+    --warn:#9a6400; --warnbg:#fff4e0;
+    --err:#c0392b; --errbg:#fdecea; --info:#1f6feb; --infobg:#eaf2ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:28px 20px;background:var(--bg);color:var(--text);
+    font-family:"Microsoft YaHei","PingFang SC",-apple-system,sans-serif;line-height:1.65}
+  .wrap{max-width:900px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:22px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:24px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+  .card .n{font-size:26px;font-weight:600;line-height:1.2}
+  .card .l{font-size:12px;color:var(--muted);margin-top:2px}
+  .n.ok{color:var(--ok)} .n.warn{color:var(--warn)} .n.err{color:var(--err)} .n.info{color:var(--info)}
+  section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin-bottom:14px}
+  h2{font-size:15px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+  .badge{font-size:11px;padding:2px 8px;border-radius:20px;font-weight:400}
+  .b-ok{background:var(--okbg);color:var(--ok)}
+  .b-warn{background:var(--warnbg);color:var(--warn)}
+  .b-err{background:var(--errbg);color:var(--err)}
+  .b-info{background:var(--infobg);color:var(--info)}
+  ul{margin:0;padding-left:20px}
+  li{margin:4px 0;font-size:13px}
+  .empty{color:var(--muted);font-size:13px;margin:0}
+  .field{color:var(--muted);font-size:12px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line)}
+  th{color:var(--muted);font-weight:500;font-size:12px}
+  .banner{padding:14px 18px;border-radius:10px;margin-bottom:18px;font-size:14px}
+  .b-good{background:var(--okbg);color:var(--ok)}
+  .b-warn{background:var(--warnbg);color:var(--warn)}
+  .b-bad{background:var(--errbg);color:var(--err)}
+  code{background:#eef0f3;padding:1px 5px;border-radius:4px;font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Notion ↔ Microsoft To Do 同步报告</h1>
+<div class="sub">
+  ${new Date().toLocaleString("zh-CN")}　｜　模式：${DRY ? "干跑（未实际修改）" : "实际同步"}　｜　冲突策略：${esc(cfg.conflictStrategy)}
+</div>
+
+${
+  issues === 0
+    ? `<div class="banner b-good">✔ 同步完成，没有冲突也没有错误。</div>`
+    : `<div class="banner ${stat.errors.length ? "b-bad" : "b-warn"}">${
+        stat.errors.length
+          ? "✘ 有 " + stat.errors.length + " 条出错"
+          : "⚠ 有 " + stat.conflicts.length + " 条冲突"
+      }，详见下方。</div>`
+}
+
+<div class="cards">
+  <div class="card"><div class="n info">${stat.totalNotion}</div><div class="l">Notion 任务数</div></div>
+  <div class="card"><div class="n info">${stat.totalTodo}</div><div class="l">To Do 任务数</div></div>
+  <div class="card"><div class="n ${stat.matched ? "ok" : ""}">${stat.matched}</div><div class="l">成功配对</div></div>
+  <div class="card"><div class="n ${stat.created.length ? "info" : ""}">${stat.created.length}</div><div class="l">新建</div></div>
+  <div class="card"><div class="n ${stat.pushed.length ? "ok" : ""}">${stat.pushed.length}</div><div class="l">推到 To Do</div></div>
+  <div class="card"><div class="n ${stat.pulled.length ? "ok" : ""}">${stat.pulled.length}</div><div class="l">拉回 Notion</div></div>
+  <div class="card"><div class="n ${stat.conflicts.length ? "warn" : ""}">${stat.conflicts.length}</div><div class="l">冲突</div></div>
+  <div class="card"><div class="n ${stat.errors.length ? "err" : ""}">${stat.errors.length}</div><div class="l">错误</div></div>
+</div>
+
+<section>
+  <h2>➕ 新建 <span class="badge ${stat.created.length ? "b-info" : "b-ok"}">${stat.created.length}</span></h2>
+  ${items(stat.created, (x) => `<li>${esc(x.title)} <span class="field">— ${esc(x.action)}</span></li>`)}
+</section>
+
+<section>
+  <h2>↑ 推送到 To Do <span class="badge ${stat.pushed.length ? "b-ok" : "b-ok"}">${stat.pushed.length}</span></h2>
+  ${items(stat.pushed, (x) => `<li>${esc(x.title)} <span class="field">— 改字段：${esc(x.fields)}</span></li>`)}
+</section>
+
+<section>
+  <h2>↓ 拉回 Notion <span class="badge ${stat.pulled.length ? "b-ok" : "b-ok"}">${stat.pulled.length}</span></h2>
+  ${items(stat.pulled, (x) => `<li>${esc(x.title)} <span class="field">— 改字段：${esc(x.fields)}</span></li>`)}
+</section>
+
+${
+  stat.conflicts.length
+    ? `<section>
+  <h2>⚠ 冲突（两边都改了同一字段）<span class="badge b-warn">${stat.conflicts.length}</span></h2>
+  <p class="empty" style="margin-bottom:8px">按策略 <code>${esc(cfg.conflictStrategy)}</code> 裁决，获胜方已写入。</p>
+  <table><thead><tr><th>任务</th><th>字段</th><th>Notion 值</th><th>To Do 值</th><th>采用</th></tr></thead><tbody>
+  ${stat.conflicts
+    .map(
+      (c) =>
+        c.items
+          .map(
+            (i) =>
+              `<tr><td>${esc(c.title)}</td><td>${esc(i.field)}</td><td>${esc(i.notion)}</td><td>${esc(i.todo)}</td><td><strong>${esc(i.winner)}</strong></td></tr>`
+          )
+          .join("")
+    )
+    .join("")}
+  </tbody></table>
+</section>`
+    : ""
+}
+
+${
+  stat.errors.length
+    ? `<section>
+  <h2>✘ 错误 <span class="badge b-err">${stat.errors.length}</span></h2>
+  <ul>${stat.errors.map((e) => `<li>${esc(e.title)} <span class="field">— ${esc(e.msg)}</span></li>`).join("")}</ul>
+</section>`
+    : ""
+}
+
+<section>
+  <h2>ℹ 本次配置</h2>
+  <table>
+    <tr><th>Notion 库</th><td><code>${esc(cfg.notionDbId)}</code>（✅ 任务管理 / 待办清单）</td></tr>
+    <tr><th>To Do 列表</th><td><code>${esc(cfg.todoListName || "Tasks（默认）")}</code></td></tr>
+    <tr><th>冲突策略</th><td><code>${esc(cfg.conflictStrategy)}</code>（newer = 谁改得晚听谁的）</td></tr>
+    <tr><th>基线文件</th><td><code>${esc(cfg.baselineFile)}</code></td></tr>
+  </table>
+</section>
+
+</div>
+</body>
+</html>`;
+  return html;
+}
+
+function writeReport() {
+  const dir = path.dirname(REPORT);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(REPORT, buildReport(), "utf8");
+  return REPORT;
+}
+
+// ════════════════════════════════════════════
+// ★ 主流程 ★
+// ════════════════════════════════════════════
+async function main() {
+  console.log("");
+  console.log("============================================================");
+  console.log("  Notion ↔ Microsoft To Do 双向同步");
+  console.log("  " + (DRY ? "【干跑模式】只看不改" : "【实际同步】"));
+  console.log("============================================================");
+  console.log("");
+
+  applyCloudEnv(cfg);
+
+  // ═══ 读基线（★ 优先从 Notion 读，★ 保证本地/云端一致 ★）═══
+  const baseline = await loadBaselineSmart();
+
+  const notionRows = await readNotion();
+  const todoCtx = await readTodo();
+
+  log("【3/5】配对…");
+  const pairs = buildPairs(notionRows, todoCtx.tasks);
+  log(
+    "  → 配对成功 " + stat.matched + " 组，新建 " +
+    (pairs.filter((p) => p.isNew).length + pairs.filter((p) => p.isNewFromTodo).length) +
+    " 组"
+  );
+
+  await runSync(pairs, todoCtx, baseline);
+
+  if (!DRY) {
+    // ★ ★ 写基线：★ 文件 + Notion 两边都写 ★★
+    C.saveBaseline(cfg.baselineFile, baseline);
+    await saveBaselineSmart(baseline);
+    saveConfig(cfg);
+  }
+
+  log("【4/5】生成报告…");
+  const rp = writeReport();
+  log("  → " + rp);
+
+  log("【5/5】完成");
+  console.log("");
+  console.log("  ────────────────────────────────────────");
+  console.log("   新建 " + stat.created.length +
+    " ｜ 推送 " + stat.pushed.length +
+    " ｜ 拉回 " + stat.pulled.length +
+    " ｜ 冲突 " + stat.conflicts.length +
+    " ｜ 错误 " + stat.errors.length);
+  console.log("  ────────────────────────────────────────");
+  console.log("");
+  console.log("  报告已生成，双击查看：");
+  console.log("    " + rp);
+  console.log("");
+
+  if (stat.errors.length) process.exit(1);
+}
+
+main().catch((e) => {
+  console.error("");
+  console.error("  ✘ 同步失败：" + (e && e.message ? e.message : String(e)));
+  console.error("");
+  if (e && e.stack) console.error(e.stack.split("\n").slice(1, 4).join("\n"));
+  process.exit(1);
+});
