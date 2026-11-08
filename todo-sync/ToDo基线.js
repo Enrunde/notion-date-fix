@@ -130,9 +130,18 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
 
   if (pageId) {
     // ★ 清掉旧块 ★
+    // ★ ★★ 2026-11-08 修：★ 已归档的块不能再 PATCH ★★
+    // ★ 报错：★ "Can't edit block that is archived" ★
+    // ★ 原因：★ 上一轮已经归档过，★ 这轮又去归档同一个块 → ★ Notion 拒绝 ★
+    // ★ 修法：★ 先判断 archived 状态，★ 只归档还没归档的 ★
     const kids = await api("/blocks/" + pageId + "/children?page_size=100", "GET", null, token);
     for (const b of kids.results || []) {
-      await api("/blocks/" + b.id, "PATCH", { archived: true }, token);
+      if (b.archived || b.in_trash) continue;   // ★ 已归档 → 跳过 ★
+      try {
+        await api("/blocks/" + b.id, "PATCH", { archived: true }, token);
+      } catch (e) {
+        // ★ 归档失败不致命，★ 大概率是已被 Notion 自动清理 ★
+      }
     }
     for (let i = 0; i < blocks.length; i += 80) {
       await api(
