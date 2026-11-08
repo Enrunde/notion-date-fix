@@ -43,8 +43,11 @@ jobs:
           TODO_BASELINE_FILE: ${{ runner.temp }}/ToDo基线.json
         run: node SyncMain.js --cloud
 
-      - name: 上传报告（★ 失败时能看到现场 ★）
-        if: always()
+      - name: 上传报告（★ 只在出错时上传 ★）
+        # ★★★ 为什么改成 failure() 而不是 always()：★★★
+        # ★ 每分钟跑一次 = ★ 每天 1440 个 artifact ★，★ 7 天留存会堆到 1 万个 ★
+        # ★ ★ 正常跑没变化时没人看报告，★ 只在【真的出错】时留证据 ★★
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: ToDo同步报告
@@ -52,7 +55,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # ═══════════════════════════════════════════
       # ★★★ 自续链：★ 跑完后触发自己，★ 下一分钟再跑 ★★★
       # ═══════════════════════════════════════════
       # ★ 为什么不用 cron-job.org：★
@@ -69,6 +71,10 @@ jobs:
       #   ★ 实测：★ 同步本身约 18 秒 + sleep 55 = ★ 间隔 73 秒 ★★
       #   ★ 改成 42 → ★ 18 + 42 = 60 秒 ★★ → ★ 正好每分钟一次 ★★
       #   ★ 不 sleep 的话就是「跑完立刻再跑」，★ 会把 Actions 分钟数烧光 ★
+      #
+      # ★ ★★ 双重保险：★★
+      #   ① 自续链：★ 每分钟 ★（★ 主力 ★）★★
+      #   ② cron 兜底：★ 每 5 分钟 ★（★ 链条断了它会重新续上 ★）★★
       - name: 等待 42 秒（★ 让出这一分钟 ★）
         if: success()
         run: sleep 42
