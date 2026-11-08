@@ -1,0 +1,503 @@
+#!/usr/bin/env node
+/**
+ * ============================================================
+ *  Notion ↔ Microsoft To Do 双向同步 · 核心模块
+ * ============================================================
+ *  职责：
+ *    ① 字段映射（Notion 属性 ⇄ To Do 任务字段）
+ *    ② 三方合并（Notion / To Do / 基线 → 决定最终值）
+ *    ③ 基线存取（记录上次同步后的状态）
+ *
+ *  ★ 设计原则（★ 跟你现有 flomo 同步一致 ★）：
+ *    - 基线记录「上次同步后两边各是什么」
+ *    - 只改了一边 → 采用那一边
+ *    - 两边都改了 → 用优先级规则裁决（★ 不静默丢弃，★ 写进报告 ★）
+ *
+ *  ★ 这个文件不直接跑，★ 由 同步主程序.js 调用 ★
+ * ============================================================
+ */
+
+const fs = require("fs");
+const path = require("path");
+
+// ════════════════════════════════════════════
+// ★ 一、字段映射表（★ 唯一需要改的地方 ★）★
+// ════════════════════════════════════════════
+
+/**
+ * Notion 侧 → To Do 侧
+ * kind:
+ *   text      → 纯文本
+ *   status    → Notion 状态 → To Do status
+ *   date      → Notion 日期 → To Do dueDateTime
+ *   select    → Notion 下拉 → To Do importance / categories
+ *   ignored   → ★ 不参与同步的字段 ★
+ */
+const FIELD_MAP = {
+  // ★ 标题 ★
+  title: {
+    notion: "任务",
+    todo: "title",
+    kind: "text",
+  },
+  // ★ 完成状态（★ 核心双向字段 ★）★★
+  status: {
+    notion: "状态",
+    todo: "status",
+    kind: "status",
+    // ★ Notion 状态 → To Do status ★
+    map: {
+      未开始: "notStarted",
+      进行中: "inProgress",
+      完成: "completed",
+    },
+    // ★ To Do status → Notion 状态（★ 反向 ★）★★
+    mapBack: {
+      notStarted: "未开始",
+      inProgress: "进行中",
+      completed: "完成",
+    },
+  },
+  // ★ 截止日期 ★
+  due: {
+    notion: "日期",
+    todo: "dueDateTime",
+    kind: "date",
+  },
+  // ★ ★★ 提醒 ★★ ★
+  // ★★★ 【★ 核心：★ 这才是用户真正要的 ★】★★★ ★
+  // ★ Notion 的提醒没声音也不准时，★ To Do 的提醒【有声音、准时、跨设备】★★
+  // ★ ⇒ ★ ★ Notion 的日期时刻 → To Do 的 reminderDateTime ★★
+  // ★ ★★ Graph 的硬规则：★ reminder 必须 ≤ due ★★
+  // ★ ★★ 所以 due 设为当天 23:59:59，★ reminder 用原时刻 ★★
+  reminder: {
+    notion: "提醒时间",
+    todo: "reminderDateTime",
+    kind: "date",
+    // ★ ★ 提醒时刻从哪来：★ 「提醒时间」属性优先，★ 否则用「日期」的时刻 ★
+    fallbackToDueTime: true,
+  },
+  // ★ ★ 提醒开关（★ To Do 侧才有 ★）★★
+  reminderOn: {
+    notion: null,
+    todo: "isReminderOn",
+    kind: "boolean",
+  },
+  // ★ 优先级（★ Notion 四象限 → To Do 三档 ★）★★
+  importance: {
+    notion: "优先级",
+    todo: "importance",
+    kind: "select",
+    // ★ 重要且紧急 → high，★ 重要不紧急 → normal，其余 → low ★
+    map: {
+      重要且紧急: "high",
+      重要不紧急: "normal",
+      不重要但紧急: "normal",
+      不重要不紧急: "low",
+    },
+    // ★ 反向：★ To Do 只有三档，★ 映射回最接近的 ★
+    mapBack: {
+      high: "重要且紧急",
+      normal: "重要不紧急",
+      low: "不重要不紧急",
+    },
+  },
+  // ★ 类别（★ Notion relation → To Do categories ★）★★
+  categories: {
+    notion: "类别",
+    todo: "categories",
+    kind: "relation",
+    // ★ Notion 类别库：★ collection://1be92bf9-b4d9-82ad-a4ed-073dfd1f8d9d ★
+    sourceDb: "collection://1be92bf9-b4d9-82ad-a4ed-073dfd1f8d9d",
+  },
+  // ★ 负责人（★ To Do 无对应，★ 不同步 ★）★★
+  owner: {
+    notion: "负责人",
+    todo: null,
+    kind: "ignored",
+  },
+};
+
+/** 配对用的隐藏字段名（★ 存双方 ID，★ 避免靠标题匹配 ★）★★ */
+const ID_FIELD = "SyncID";
+const TODO_ID_FIELD = "ToDoID";
+
+/**
+ * ★ 同步范围配置（★ 写进配置文件，★ 不硬编码 ★）★★
+ */
+const DEFAULT_CONFIG = {
+  // ★ Notion 侧 ★
+  notionDataSource: "collection://a1492bf9-b4d9-8346-a821-07d77eac236e",
+  notionDbId: "a1492bf9-b4d9-8346-a821-07d77eac236e",
+  // ★ 只同步这些状态的任务（★ 空数组 = 全部 ★）★★
+  notionStatusFilter: ["未开始", "进行中"],
+  // ★ 同步完成后，Notion 侧保留哪些任务（★ 已完成的不删，★ 只不同步 ★）★★
+  // ★ 建库时建议加上「同步ID」和「ToDo ID」两个 text 属性 ★
+
+  // ★ To Do 侧 ★
+  todoListName: "", // ★ 留空 = 用默认「Tasks」列表 ★
+  todoListId: "",
+
+  // ★ 冲突策略 ★
+  //   "notion" = Notion 优先，★ "todo" = To Do 优先，★ "newer" = 谁改得晚听谁的 ★
+  conflictStrategy: "newer",
+
+  // ★ 基线文件位置（★ vault 外 ★）★★
+  baselineFile: path.join("D:", "Obsidian", "同步状态", "ToDo基线.json"),
+};
+
+// ════════════════════════════════════════════
+// ★ 二、基线存取 ★
+// ════════════════════════════════════════════
+
+function loadBaseline(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveBaseline(file, baseline) {
+  const dir = path.dirname(file);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(baseline, null, 2), "utf8");
+}
+
+/**
+ * ★ 取一条的基线 ★
+ * ★ 键 = 配对键（★ 优先用同步ID，★ 没有就用标题 ★）★★
+ */
+function getBaseline(baseline, key) {
+  return baseline[key] || null;
+}
+
+/**
+ * ★ 记一条基线（★ 记录同步后两边各是什么 ★）★★
+ */
+function setBaseline(baseline, key, notionVal, todoVal, meta) {
+  baseline[key] = {
+    n: notionVal,
+    t: todoVal,
+    // ★ 记录时间戳，★ 给 "newer" 冲突策略用 ★
+    nt: meta && meta.nT ? meta.nT : null,
+    tt: meta && meta.tT ? meta.tT : null,
+    u: Date.now(),
+  };
+}
+
+// ════════════════════════════════════════════
+// ★ 三、值归一化（★ 用于比较是否真的变了 ★）
+// ════════════════════════════════════════════
+
+/**
+ * ★★ 日期归一 ★★
+ * ★ 【★ 关键：★ 必须保留时区偏移 ★】★★
+ * ★ Notion 存 "2026-11-08T10:00:00.000+08:00"，
+ * ★ 截成 "2026-11-08T10:00" 后，Graph 会按 UTC 解释 → ★ 差 8 小时 ★★
+ * ★ 所以：★ 带偏移的【原样保留】，★ 只补齐秒数 ★
+ * ★ 不带偏移的（纯日期 / 裸时间）→ 按北京时间处理 ★
+ */
+function normDate(v) {
+  if (!v) return "";
+  const s = String(v);
+
+  // ★ ① 带时区偏移的（Notion 标准格式）→ 保留偏移 ★
+  const withTz = s.match(
+    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/
+  );
+  if (withTz) {
+    const d = withTz[1];
+    const t = withTz[2];
+    const sec = withTz[3] || "00";
+    const tz = withTz[4] || "";
+    // ★ 有偏移就带上，★ 没偏移就按北京时间（+08:00）★★
+    const off = tz === "Z" ? "Z" : tz || "+08:00";
+    return d + "T" + t + ":" + sec + off;
+  }
+
+  // ★ ② 纯日期 "2026-11-08" → 补一个北京时间当天 00:00 ★
+  const dateOnly = s.match(/^(\d{4}-\d{2}-\d{2})$/);
+  if (dateOnly) {
+    return dateOnly[1] + "T00:00:00+08:00";
+  }
+
+  // ★ ③ 裸时间 "2026-11-08 10:00" → 补秒 + 北京时间 ★
+  const bare = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})$/);
+  if (bare) {
+    return bare[1] + "T" + bare[2] + ":00+08:00";
+  }
+
+  return s;
+}
+
+/**
+ * ★★ 把日期归到【北京时间的某一天】★★
+ *
+ * ★★★ 【★ 重要：★ To Do 的 dueDateTime 只有【日期粒度】★★★】
+ * ★ 微软官方文档明确写：
+ * ★   "POST/PATCH 始终忽略请求正文中 dueDateTime 的时间部分，
+ * ★    并假定时间始终为指定时区的午夜"
+ * ★ ⇒ ★ ★ To Do 存不下具体时刻，★ 所以比对时只能比【天】★★
+ * ★ ⇒ ★ 想要"下午 3 点前"这种语义，★ 得用 reminderDateTime（提醒）★★
+ *
+ * @param v      日期值
+ * @param isGraph true = Graph 返回的值（★ UTC，★ 且不带 Z ★）
+ */
+function bjDay(v, isGraph) {
+  if (!v) return "";
+  const s = String(v);
+
+  // ★ ① 纯日期 → 直接取 ★
+  const pure = s.match(/^(\d{4}-\d{2}-\d{2})$/);
+  if (pure) return pure[1];
+
+  // ★ ② Graph 的值：★ UTC 但不带 Z ★ → 补 Z 再转北京时间 ★
+  if (isGraph) {
+    const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
+    if (m) {
+      const t = Date.parse(m[1] + "T" + m[2] + ":00Z");
+      if (!isNaN(t)) {
+        return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10);
+      }
+    }
+    return s.slice(0, 10);
+  }
+
+  // ★ ③ Notion 的值：★ 自带偏移（或纯日期）★ → 按偏移解析再转北京时间 ★
+  const t = Date.parse(s);
+  if (!isNaN(t)) {
+    return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+  return s.slice(0, 10);
+}
+
+/**
+ * ★★ 两个日期值是否代表【同一天】★★
+ * ★ ★ 因为 To Do 只有日期粒度，★ 所以只能比天，★ 不能比时刻 ★★
+ */
+function sameDate(a, b, aIsGraph, bIsGraph) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return bjDay(a, !!aIsGraph) === bjDay(b, !!bIsGraph);
+}
+
+/**
+ * ★★★ 把 Notion 的日期值转成 Graph 的 dateTimeTimeZone ★★★
+ *
+ * ★ Graph 的规则（★ 官方文档 ★）：
+ * ★   "POST/PATCH 始终忽略 dueDateTime 的时间部分，
+ * ★    并假定时间始终为指定时区的午夜"
+ * ★ ⇒ ★ dueDateTime 【只能到天】，★ 想留时刻必须用 reminderDateTime ★
+ *
+ * @param val        Notion 的日期字符串
+ * @param endOfDay   true = 取当天 23:59:59（★ 用作 due ★）
+ * @returns { dateTime, timeZone } 或 null
+ */
+function toGraphDate(val, endOfDay) {
+  if (!val) return null;
+  const s = String(val);
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2}))?/);
+  if (!m) return null;
+
+  const day = m[1];
+  // ★ 纯日期（★ 没时刻 ★）★★
+  // ★ due → 当天 23:59:59 ★
+  // ★ reminder → 【不生成】（★ 没有时刻就没法提醒 ★）★★
+  if (!m[2]) {
+    if (!endOfDay) return null;
+    return { dateTime: day + "T23:59:59", timeZone: "China Standard Time" };
+  }
+
+  const hh = m[2];
+  const mm = m[3] || "00";
+
+  // ★ ★★ 00:00 = 【没指定时刻】，★ 不当成真的提醒时间 ★★
+  // ★ ★ 原因：★ 半夜 0 点响铃纯属噪音，★ 而用户填 00:00 多半是【只要日期】★★
+  // ★ ★ 而且 Notion 里显示 00:00 也不好看，★ 正常应该是纯日期 ★★
+  if (!endOfDay && hh === "00" && mm === "00") {
+    return null;
+  }
+
+  // ★ 有时刻 ★
+  if (endOfDay) {
+    // ★ due：★ 当天 23:59:59（★ 保证 reminder ≤ due ★）★★
+    return { dateTime: day + "T23:59:59", timeZone: "China Standard Time" };
+  }
+  // ★ reminder：★ 用原时刻 ★
+  return { dateTime: day + "T" + hh + ":" + mm + ":00", timeZone: "China Standard Time" };
+}
+
+/**
+ * ★★★ 计算一条任务的提醒时刻 ★★★
+ *
+ * ★ 规则：★
+ * ★   ① 「提醒时间」属性有值 → ★ 用它 ★
+ * ★   ② 否则「日期」带时刻 → ★ 用日期的时刻 ★
+ * ★   ③ 都没有 → ★ 不提醒 ★
+ *
+ * ★★ 为什么这样：★★
+ * ★ Notion 的「日期」本来就有时刻（★ 21 条里有 16 条带 ★）
+ * ★ ★ 绝大多数情况直接用它，★ 用户零操作 ★★
+ * ★ ★ 「提醒时间」属性是给特殊情况留的出口：★★
+ * ★ ★ ★ 比如「明天下午 3 点前」这种【日期和提醒时刻不同】的场景 ★★
+ *
+ * @param dueVal      Notion 的「日期」值
+ * @param reminderVal Notion 的「提醒时间」值
+ */
+function computeReminder(dueVal, reminderVal) {
+  // ★ ① 显式的「提醒时间」优先 ★
+  if (reminderVal) {
+    const r = toGraphDate(reminderVal, false);
+    if (r) return r;
+  }
+  // ★ ② 退回「日期」的时刻 ★
+  if (dueVal) {
+    const r = toGraphDate(dueVal, false);
+    if (r) return r;
+  }
+  // ★ ③ 没有时刻 → 不提醒 ★
+  return null;
+}
+
+/** 状态归一 */
+function normStatus(v) {
+  if (!v) return "";
+  return String(v).trim();
+}
+
+/** 通用归一 */
+function norm(v) {
+  if (v === null || v === undefined) return "";
+  if (Array.isArray(v)) return v.map(norm).sort().join(",");
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v).trim();
+}
+
+/** 两个值是否相等（★ 归一后比 ★） */
+function same(a, b) {
+  return norm(a) === norm(b);
+}
+
+// ════════════════════════════════════════════
+// ★ 四、三方合并 ★
+// ════════════════════════════════════════════
+
+/**
+ * ★★ 核心：三方合并单个字段 ★★
+ *
+ * @param base   基线值（★ 上次同步后的值，★ 没有则 null ★）
+ * @param cur    当前值（★ 本次读到的 ★）
+ * @param other  对方值（★ 本次读到的 ★）
+ * @param strat  冲突策略：notion / todo / newer
+ * @param stamps 双方的时间戳 { n: xxx, t: xxx }
+ * @param cmp    比较方式：★ "date" = 按【时刻】比，★ 缺省 = 字符串比 ★★
+ * @returns { value, action, conflict }
+ *   action: "keep" | "push" | "pull" | "both-same"
+ */
+function merge3(base, cur, other, strat, stamps, cmp) {
+  // ★ ★ 日期比较走 sameDate（★ 按时刻，★ 不看字符串 ★）★★
+  const eq = cmp === "date" ? sameDate : same;
+
+  const curChanged = base === null ? true : !eq(base, cur);
+  const otherChanged = base === null ? false : !eq(base, other);
+
+  // ★ 情况 1：只有一边变了 → 采用变了的那边 ★
+  if (curChanged && !otherChanged) {
+    return { value: cur, action: "push", conflict: false };
+  }
+  if (!curChanged && otherChanged) {
+    return { value: other, action: "pull", conflict: false };
+  }
+
+  // ★ 情况 2：两边都没变 → 不用动 ★
+  if (!curChanged && !otherChanged) {
+    return { value: cur, action: "keep", conflict: false };
+  }
+
+  // ★ 情况 3：两边都变了 ★
+  if (eq(cur, other)) {
+    // ★ 值一样 → 不用动 ★
+    return { value: cur, action: "keep", conflict: false };
+  }
+
+  // ★ 值不同 → 按策略裁决 ★
+  let winner;
+  if (strat === "notion") {
+    winner = cur;
+  } else if (strat === "todo") {
+    winner = other;
+  } else {
+    // ★ newer：★ 谁改得晚听谁的 ★
+    const nt = stamps && stamps.n ? stamps.n : 0;
+    const tt = stamps && stamps.t ? stamps.t : 0;
+    winner = nt >= tt ? cur : other;
+  }
+  return {
+    value: winner,
+    action: winner === cur ? "push" : "pull",
+    conflict: true,
+  };
+}
+
+// ════════════════════════════════════════════
+// ★ 五、字段值提取（★ 从 Notion 属性 / To Do 任务里取值 ★）
+// ════════════════════════════════════════════
+
+/** 取 Notion 属性值（★ 按类型 ★） */
+function readNotionProp(props, name) {
+  const p = props[name];
+  if (!p) return null;
+  const t = p.type;
+  if (t === "title") return p.title.map((x) => x.plain_text).join("");
+  if (t === "rich_text") return p.rich_text.map((x) => x.plain_text).join("");
+  if (t === "status") return p.status ? p.status.name : null;
+  if (t === "select") return p.select ? p.select.name : null;
+  if (t === "multi_select") return p.multi_select.map((x) => x.name);
+  if (t === "checkbox") return p.checkbox;
+  if (t === "date") return p.date ? p.date.start : null;
+  if (t === "relation") return p.relation.map((r) => r.id);
+  if (t === "formula") {
+    const f = p.formula;
+    if (f.type === "string") return f.string;
+    if (f.type === "checkbox") return f.checkbox;
+    if (f.type === "date") return f.date ? f.date.start : null;
+  }
+  return null;
+}
+
+/** 取 To Do 任务值 */
+function readTodoProp(task, field) {
+  if (!task) return null;
+  const v = task[field];
+  if (field === "dueDateTime") {
+    return v ? v.dateTime : null;
+  }
+  return v === undefined ? null : v;
+}
+
+// ════════════════════════════════════════════
+// ★ 六、导出 ★
+// ════════════════════════════════════════════
+
+module.exports = {
+  FIELD_MAP,
+  ID_FIELD,
+  TODO_ID_FIELD,
+  DEFAULT_CONFIG,
+  loadBaseline,
+  saveBaseline,
+  getBaseline,
+  setBaseline,
+  norm,
+  normDate,
+  sameDate,
+  bjDay,
+  toGraphDate,
+  computeReminder,
+  normStatus,
+  same,
+  merge3,
+  readNotionProp,
+  readTodoProp,
+};
