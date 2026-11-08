@@ -81,7 +81,12 @@ async function callApi(method, endpoint, body, apiVersion) {
       "Content-Type": "application/json",
     },
   };
-  if (body !== undefined) opts.body = JSON.stringify(body);
+  // ★ ★ GET/HEAD 不能带 body，★ 且 null 也不能 stringify（★ 会变成 "null" 字符串 ★）★★
+  // ★ ★ 症状：★ "Request with GET/HEAD method cannot have body." ★★
+  const m = String(method || "").toUpperCase();
+  if (body !== undefined && body !== null && m !== "GET" && m !== "HEAD") {
+    opts.body = JSON.stringify(body);
+  }
 
   const resp = await fetch(BASE + "/" + endpoint.replace(/^\/+/, ""), opts);
   const text = await resp.text();
