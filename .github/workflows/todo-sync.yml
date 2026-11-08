@@ -19,6 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     # ★ 单次最多 10 分钟（★ 正常 1-2 分钟就够 ★）★★
     timeout-minutes: 10
+    # ★★★ 并发锁（★ 每分钟触发时必须加这个 ★）★★★
+    # ★ 不加的话：★ 上一次没跑完，★ 这次的会排队 → 队列越堆越长 ★★
+    # ★ 而且两次同步可能同时写基线 → ★ 基线打架 ★★
+    # ★ cancel-in-progress: false = ★ 不打断正在跑的那个 ★（★ 宁可少跑一次也别打断 ★）★★
+    concurrency:
+      group: todo-sync
+      cancel-in-progress: false
     steps:
       - name: 拉取代码
         uses: actions/checkout@v5
