@@ -1,10 +1,9 @@
 name: Notion ↔ Microsoft To Do 双向同步
 
 # ★★★ 每 5 分钟跑一次（★ 公开仓库 → 分钟数无限 ★）★★★
-# ★ ★ 为什么 5 分钟：★ 用户要「提醒准时」，★ 同步越快提醒越来得及响 ★★
-# ★ ★ cron 用 UTC，★ 但这里不需要换算成北京时间（★ 每 5 分钟都一样 ★）★★
-# ★ ★ GitHub 的 cron 实际会延迟 1~3 分钟（★ 繁忙时更多 ★）★★
-# ★ ★ ★ 所以：★ 重要且时间紧的任务，★ 顺手点一下本地 2-sync.bat ★★★ ★★
+# ★ ★ 这个是【兜底】：★ 每 5 分钟必定触发一次，★ 保证链条断了也能续上 ★★
+# ★ ★ ★ 真正的精准触发靠【自续链】：★ 跑完后用 PAT 触发自己 ★★
+# ★ ★ ★ 链条每分钟走一步 → ★★ 实际同步间隔约 1 分钟 ★★
 on:
   schedule:
     - cron: "*/5 * * * *"
@@ -52,3 +51,45 @@ jobs:
           path: ${{ runner.temp }}/ToDo同步报告.html
           if-no-files-found: ignore
           retention-days: 7
+
+      # ═══════════════════════════════════════════
+      # ★★★ 自续链：★ 跑完后触发自己，★ 下一分钟再跑 ★★★
+      # ═══════════════════════════════════════════
+      # ★ 为什么不用 cron-job.org：★
+      #   ① ★ 它的注册页服务端报错，★ 用户试了两小时注册不上 ★
+      #   ② ★ GitHub 自带的 cron 实测只延迟 1-2 分钟 ★（★ 而另一个用固定时刻的 workflow 延迟 30-45 分钟 ★）★★
+      #   ③ ★ 自续链不依赖任何第三方，★ 不用注册、★ 不用把 Token 交给第三方 ★★
+      #
+      # ★ 为什么必须用 PAT 而不是 GITHUB_TOKEN：★
+      #   ★ GITHUB_TOKEN 触发的 workflow_dispatch 【不会】创建新 run（★ 官方防递归机制 ★）★★
+      #   → ★ 所以用存起来的 PAT（★ 有 workflow scope ★）★★
+      #
+      # ★ 为什么要有 sleep 55：★
+      #   ★ 不 sleep 就是「跑完立刻再跑」，★ 会把 Actions 分钟数烧光 ★
+      #   ★ 而且★ 用户要的「准点」是分钟级，★ 55 秒足够 ★★
+      - name: 等待 55 秒（★ 让出这一分钟 ★）
+        if: success()
+        run: sleep 55
+
+      - name: 触发下一次（★ 自续链 ★）
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -e
+          echo "→ 触发下一次同步…"
+          CODE=$(curl -s -o /tmp/disp.out -w "%{http_code}" -X POST \
+            -H "Authorization: token $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d '{"ref":"main"}' \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/todo-sync.yml/dispatches")
+          echo "→ GitHub 响应: HTTP $CODE"
+          if [ "$CODE" = "204" ] || [ "$CODE" = "200" ]; then
+            echo "✔ 链条已续上（★ 约 1 分钟后自动再跑 ★）"
+          else
+            echo "⚠ 触发失败 HTTP $CODE："
+            cat /tmp/disp.out || true
+            echo ""
+            echo "★ 不影响本次同步结果 ★，★ 5 分钟后的 cron 会兜底 ★"
+          fi
