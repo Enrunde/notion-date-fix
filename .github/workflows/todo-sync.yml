@@ -1,0 +1,46 @@
+name: Notion ↔ Microsoft To Do 双向同步
+
+# ★★★ 每 5 分钟跑一次（★ 公开仓库 → 分钟数无限 ★）★★★
+# ★ ★ 为什么 5 分钟：★ 用户要「提醒准时」，★ 同步越快提醒越来得及响 ★★
+# ★ ★ cron 用 UTC，★ 但这里不需要换算成北京时间（★ 每 5 分钟都一样 ★）★★
+# ★ ★ GitHub 的 cron 实际会延迟 1~3 分钟（★ 繁忙时更多 ★）★★
+# ★ ★ ★ 所以：★ 重要且时间紧的任务，★ 顺手点一下本地 2-sync.bat ★★★ ★★
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  # ★ 也能在网页上手动点一下跑 ★
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    # ★ 单次最多 10 分钟（★ 正常 1-2 分钟就够 ★）★★
+    timeout-minutes: 10
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v5
+
+      - name: 设定 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: 执行同步
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          MS_REFRESH_TOKEN: ${{ secrets.MS_REFRESH_TOKEN }}
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
+          TODO_BASELINE_FILE: ${{ runner.temp }}/ToDo基线.json
+        run: node SyncMain.js --cloud
+
+      - name: 上传报告（★ 失败时能看到现场 ★）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToDo同步报告
+          path: ${{ runner.temp }}/ToDo同步报告.html
+          if-no-files-found: ignore
+          retention-days: 7
