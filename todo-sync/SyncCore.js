@@ -290,8 +290,19 @@ function sameDate(a, b, aIsGraph, bIsGraph) {
  * ★    并假定时间始终为指定时区的午夜"
  * ★ ⇒ ★ dueDateTime 【只能到天】，★ 想留时刻必须用 reminderDateTime ★
  *
+ * ★ ★★★ 【★ due 的时刻必须取【中午 12:00】，★ 不能取 23:59:59 ★★★】★★
+ * ★ ★★ 原因（★ 2026-11-08 实测踩出来的坑 ★）：★★
+ * ★   due 推 2026-11-08T23:59:59+08:00 → ★ Graph 存成 UTC 2026-11-08T15:59:59Z ★
+ * ★   ★ Graph 取整后返回 2026-11-08T16:00:00 ★
+ * ★   ★ 换算回北京时间 = 2026-11-09 00:00 → ★★ 跨天了！★★
+ * ★   ★★ 结果：★ To Do 里每个任务的到期日都【比 Notion 晚一天】★★
+ * ★   ★★ 而且日期比对永远不一致 → ★ 每次同步都在判"要改" → ★ 循环打架 ★★
+ * ★ ★★ 改成 12:00（★ 当天正午 ★）→ ★ 存成 UTC 04:00 → ★ 返回 04:00 ★★
+ * ★ ★★ 换算回北京时间还是 2026-11-08 → ★★ 日期正确 ★★
+ * ★ ★★ 且 12:00 仍晚于当天任何正常提醒时刻（★ 提醒通常在 12 点前 ★）★★
+ *
  * @param val        Notion 的日期字符串
- * @param endOfDay   true = 取当天 23:59:59（★ 用作 due ★）
+ * @param endOfDay   true = 取当天中午 12:00（★ 用作 due ★）
  * @returns { dateTime, timeZone } 或 null
  */
 function toGraphDate(val, endOfDay) {
@@ -302,11 +313,11 @@ function toGraphDate(val, endOfDay) {
 
   const day = m[1];
   // ★ 纯日期（★ 没时刻 ★）★★
-  // ★ due → 当天 23:59:59 ★
+  // ★ due → 当天中午 12:00 ★
   // ★ reminder → 【不生成】（★ 没有时刻就没法提醒 ★）★★
   if (!m[2]) {
     if (!endOfDay) return null;
-    return { dateTime: day + "T23:59:59", timeZone: "China Standard Time" };
+    return { dateTime: day + "T12:00:00", timeZone: "China Standard Time" };
   }
 
   const hh = m[2];
@@ -321,8 +332,8 @@ function toGraphDate(val, endOfDay) {
 
   // ★ 有时刻 ★
   if (endOfDay) {
-    // ★ due：★ 当天 23:59:59（★ 保证 reminder ≤ due ★）★★
-    return { dateTime: day + "T23:59:59", timeZone: "China Standard Time" };
+    // ★ due：★ 当天中午 12:00（★ ★ 保证 reminder ≤ due ★ ★ 且不跨天 ★）★★
+    return { dateTime: day + "T12:00:00", timeZone: "China Standard Time" };
   }
   // ★ reminder：★ 用原时刻 ★
   return { dateTime: day + "T" + hh + ":" + mm + ":00", timeZone: "China Standard Time" };
@@ -384,6 +395,60 @@ function same(a, b) {
 // ════════════════════════════════════════════
 
 /**
+ * ★★ 把【北京时间的日期+时刻】归一 ★★
+ *
+ * ★ Graph 返回 UTC（★ 不带 Z ★），★ Notion 带 +08:00 偏移
+ * ★ ★ 两者都要转成【北京时间】才能比 ★★
+ *
+ * @param v    日期时间字符串
+ * @param isGraph true = Graph 返回的值（★ UTC，★ 且不带 Z ★）
+ * @returns "YYYY-MM-DDTHH:mm" 或 ""
+ */
+function bjMoment(v, isGraph) {
+  if (!v) return "";
+  const s = String(v);
+
+  // ★ ① 纯日期 → 没有时刻 ★
+  const pure = s.match(/^(\d{4}-\d{2}-\d{2})$/);
+  if (pure) return pure[1];
+
+  // ★ ② Graph 的值：★ UTC 但不带 Z ★ → 补 Z 再转北京时间 ★
+  if (isGraph) {
+    const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/);
+    if (m) {
+      const t = Date.parse(m[1] + "T" + m[2] + ":" + m[3] + ":00Z");
+      if (!isNaN(t)) {
+        const bj = new Date(t + 8 * 3600 * 1000);
+        return bj.toISOString().slice(0, 16);
+      }
+    }
+    return s.slice(0, 16);
+  }
+
+  // ★ ③ Notion 的值：★ 自带偏移 ★ → 按偏移解析再转北京时间 ★
+  const t = Date.parse(s);
+  if (!isNaN(t)) {
+    const bj = new Date(t + 8 * 3600 * 1000);
+    return bj.toISOString().slice(0, 16);
+  }
+  return s.slice(0, 16);
+}
+
+/**
+ * ★★ 两个提醒时刻是否相同 ★★
+ *
+ * ★ ★ 提醒必须按【时刻】比，★ 不能按天比 ★★
+ * ★ （★ 15:00 和 16:00 是完全不同的提醒 ★）★★
+ */
+function sameMoment(a, b, aIsGraph, bIsGraph) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return bjMoment(a, !!aIsGraph) === bjMoment(b, !!bIsGraph);
+}
+
+// ════════════════════════════════════════════
+
+/**
  * ★★ 核心：三方合并单个字段 ★★
  *
  * @param base   基线值（★ 上次同步后的值，★ 没有则 null ★）
@@ -391,13 +456,19 @@ function same(a, b) {
  * @param other  对方值（★ 本次读到的 ★）
  * @param strat  冲突策略：notion / todo / newer
  * @param stamps 双方的时间戳 { n: xxx, t: xxx }
- * @param cmp    比较方式：★ "date" = 按【时刻】比，★ 缺省 = 字符串比 ★★
+ * @param cmp    比较方式：★
+ *   "date"     = 按【天】比 ★
+ *   "reminder" = 按【北京时间的时刻】比 ★
+ *   缺省       = 字符串比 ★★
  * @returns { value, action, conflict }
  *   action: "keep" | "push" | "pull" | "both-same"
  */
 function merge3(base, cur, other, strat, stamps, cmp) {
-  // ★ ★ 日期比较走 sameDate（★ 按时刻，★ 不看字符串 ★）★★
-  const eq = cmp === "date" ? sameDate : same;
+  // ★ ★ 比较函数（★ 按字段类型选 ★）★★
+  let eq;
+  if (cmp === "date") eq = sameDate;
+  else if (cmp === "reminder") eq = sameMoment;
+  else eq = same;
 
   const curChanged = base === null ? true : !eq(base, cur);
   const otherChanged = base === null ? false : !eq(base, other);
@@ -493,6 +564,8 @@ module.exports = {
   normDate,
   sameDate,
   bjDay,
+  bjMoment,
+  sameMoment,
   toGraphDate,
   computeReminder,
   normStatus,
