@@ -1,0 +1,13 @@
+{
+  "notionDataSource": "collection://a1492bf9-b4d9-8346-a821-07d77eac236e",
+  "notionDbId": "a1492bf9-b4d9-8346-a821-07d77eac236e",
+  "notionStatusFilter": [
+    "未开始",
+    "进行中"
+  ],
+  "todoListName": "任务",
+  "todoListId": "AQMkADAwATNiZmYAZC1iNmQ2LTM1NzYtMDACLTAwCgAuAAADbVmS0Kv-cU_txDJivXeCZgEAmnYZVzUSZ0WWsBmZfwzv3gAAAgESAAAA",
+  "conflictStrategy": "newer",
+  "baselineFile": "D:\\Obsidian\\同步状态\\ToDo基线.json",
+  "pullUnknownToDo": false
+}
