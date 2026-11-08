@@ -13,6 +13,10 @@ on:
     - cron: "10 17 * * *"   # 北京时间 01:10
     - cron: "10 19 * * *"   # 北京时间 03:10
     - cron: "10 21 * * *"   # 北京时间 05:10
+    # ★ ★★ Notion ↔ To Do 同步（★ 每 5 分钟 ★）★★
+    # ★ ★ 放在这个文件里，★ 是为了借用【已被 GitHub 调度器认领】的 workflow ★
+    # ★ ★ （★ 单独建新 workflow 时，★ 调度器可能要等很久才认 ★）★★
+    - cron: "*/5 * * * *"
   # 也能在网页上手动点一下跑
   workflow_dispatch:
 
@@ -52,3 +56,36 @@ jobs:
             git commit -m "chore: 自动记录新发现的重复任务名"
             git push
           fi
+
+  # ════════════════════════════════════════════
+  # ★ Notion ↔ Microsoft To Do 双向同步（★ 每 5 分钟 ★）
+  # ════════════════════════════════════════════
+  todo-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v5
+
+      - name: 设定 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: 执行同步
+        working-directory: todo-sync
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          MS_REFRESH_TOKEN: ${{ secrets.MS_REFRESH_TOKEN }}
+          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
+          TODO_BASELINE_FILE: ${{ runner.temp }}/ToDo基线.json
+        run: node SyncMain.js --cloud
+
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToDo同步报告
+          path: ${{ runner.temp }}/ToDo同步报告.html
+          if-no-files-found: ignore
+          retention-days: 7
