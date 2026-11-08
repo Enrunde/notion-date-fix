@@ -20,6 +20,7 @@ const path = require("path");
 const C = require("./SyncCore.js");
 const { TodoClient } = require("./ToDoClient.js");
 const BASE = require("./ToDo基线.js");
+const SUB = require("./SubtaskSync.js");
 
 /**
  * ★★ 加载 Notion 客户端 ★★
@@ -109,6 +110,7 @@ const stat = {
   conflicts: [],   // ★ 冲突 ★
   skipped: [],     // ★ 跳过的 ★
   errors: [],      // ★ 出错的 ★
+  subtasks: [],    // ★ 子任务同步的 ★
   matched: 0,      // ★ 配对成功的 ★
   totalNotion: 0,
   totalTodo: 0,
@@ -150,7 +152,9 @@ async function readNotion() {
     log("  → 范围内（" + filter.join("/") + "）：" + kept.length + " 条");
     log("  → 跳过（★ 已完成的历史记录 ★）：" + (rows.length - kept.length) + " 条");
   }
-  return kept;
+  // ★ ★★ 同时返回【全部】任务，★ 给子任务那一轮用 ★★
+  // ★ ★★ 原因：★ 子任务勾选进度是持续的，★ 已完成的任务也要同步清单 ★★
+  return { kept: kept, all: rows };
 }
 
 /** ★ 读一条 Notion 任务的字段（★ 按映射表 ★）★★ */
@@ -670,6 +674,9 @@ async function runSync(pairs, todoCtx, baseline) {
         });
       }
 
+      // ★ ★★ 子任务由【独立一轮】处理（★ syncAllSubtasks ★）★★
+      // ★ ★★ 原因：★ 子任务的勾选进度是持续的，★ 已完成的任务也要同步 ★★
+
       // ★ 写基线（★ 记录同步【后】的最终状态 ★）★★
       // ★ ★★ 【★ 关键：★ 必须记【合并后的最终值 m.final】，★★
       // ★   不是【同步前读到的旧值】★★
@@ -730,6 +737,105 @@ async function runSync(pairs, todoCtx, baseline) {
       stat.errors.push({ title, msg: String(e.message).slice(0, 160) });
     }
   }
+}
+
+// ════════════════════════════════════════════
+// ★ ★★ 子任务同步（★ 独立一轮 ★）★★
+// ════════════════════════════════════════════
+/**
+ * ★ ★★ 把 Notion 正文里的子任务（to_do 块）同步成 To Do 的清单项 ★★
+ *
+ * ★ ★★ 为什么【独立一轮】而不是挂在主同步里：★★
+ * ★   主同步只处理【未开始/进行中】的任务（★ 同步范围 ★）★★
+ * ★   ★ 但子任务的【勾选进度】是持续的 ★——★★
+ * ★   ★ 一个已完成的任务，★ 它的子任务可能还在推进 ★
+ * ★   ★ 而且用户在 To Do 里勾了子任务，★ 也该回写到 Notion ★★
+ * ★ → ★ 所以这一轮扫【所有有 ToDo ID 的任务】，★ 不受同步范围限制 ★★
+ *
+ * ★ ★★ 成本控制：★★
+ * ★   只有【有子任务】的任务才会真正写 To Do ★
+ * ★   绝大多数任务没有子任务 → ★ 只是多读一次 Notion 块 ★★
+ */
+async function syncAllSubtasks(notionRows, todoCtx) {
+  const { client, list } = todoCtx;
+  const byTodoId = new Map();
+  for (const t of todoCtx.tasks) byTodoId.set(t.id, t);
+
+  let checked = 0, changed = 0;
+
+  for (const page of notionRows) {
+    const p = page.properties || {};
+    const todoId = C.readNotionProp(p, "ToDo ID") || "";
+    if (!todoId || !byTodoId.has(todoId)) continue;   // ★ 没配对的不管 ★
+    const title = C.readNotionProp(p, C.FIELD_MAP.title.notion) || "";
+
+    try {
+      const subs = await SUB.readNotionSubtasks(page.id);
+      if (!subs.length) continue;
+      checked++;
+
+      const td = byTodoId.get(todoId);
+      if (DRY) {
+        stat.subtasks.push({
+          title,
+          action: "子任务 " + subs.length + " 项（干跑）",
+        });
+        continue;
+      }
+
+      // ★ ★★ 方向裁决需要时间戳 ★★
+      // ★ Notion 侧：★ 页面最后编辑时间 ★
+      // ★ To Do 侧：★ 任务最后修改时间 ★（★ 清单项本身没有时间戳 ★）★★
+      const r = await SUB.syncSubtasksToTodo(
+        client,
+        list.id,
+        td.id,
+        subs,
+        {
+          nTime: page.last_edited_time,
+          tTime: td.lastModifiedDateTime,
+        }
+      );
+      if (r.added || r.updated || r.removed || r.backToNotion) {
+        changed++;
+        stat.subtasks.push({
+          title,
+          action:
+            "新增 " + r.added + " / 改 " + r.updated + " / 删 " + r.removed +
+            (r.backToNotion ? " / 回写Notion " + r.backToNotion : ""),
+        });
+      }
+
+      // ★ ★★ 反向：★ To Do 里勾了 → Notion 正文也打勾 ★★
+      // ★ ★★ 只在【To Do 侧更新过】时才回写，★ 避免和上面的推送打架 ★★
+      if (r.backToNotion > 0) {
+        try {
+          const items = await client.checklistItems(list.id, td.id);
+          const stateMap = SUB.buildCheckStateFromTodo(items);
+          if (Object.keys(stateMap).length) {
+            const blocks = await nc.listBlockChildren(page.id);
+            const n = await SUB.writeNotionSubtaskChecks(
+              page.id,
+              blocks,
+              stateMap
+            );
+            if (n) {
+              stat.subtasks.push({
+                title,
+                action: "回写 Notion 勾选 " + n + " 项",
+              });
+            }
+          }
+        } catch (e) {
+          /* 反向失败不致命 */
+        }
+      }
+    } catch (e) {
+      /* 子任务同步失败不致命，★ 不影响主流程 ★ */
+    }
+  }
+
+  log("  → 子任务：扫到 " + checked + " 个带子任务的任务，★ 改动 " + changed + " 个 ★");
 }
 
 // ════════════════════════════════════════════
@@ -847,6 +953,15 @@ ${
 </section>
 
 ${
+  stat.subtasks.length
+    ? `<section>
+  <h2>☑ 子任务（★ Notion 正文 ↔ To Do 清单项 ★）<span class="badge b-info">${stat.subtasks.length}</span></h2>
+  <ul>${stat.subtasks.map((x) => `<li>${esc(x.title)} <span class="field">— ${esc(x.action)}</span></li>`).join("")}</ul>
+</section>`
+    : ""
+}
+
+${
   stat.conflicts.length
     ? `<section>
   <h2>⚠ 冲突（两边都改了同一字段）<span class="badge b-warn">${stat.conflicts.length}</span></h2>
@@ -916,11 +1031,11 @@ async function main() {
   // ═══ 读基线（★ 优先从 Notion 读，★ 保证本地/云端一致 ★）═══
   const baseline = await loadBaselineSmart();
 
-  const notionRows = await readNotion();
+  const notionData = await readNotion();
   const todoCtx = await readTodo();
 
   log("【3/5】配对…");
-  const pairs = buildPairs(notionRows, todoCtx.tasks);
+  const pairs = buildPairs(notionData.kept, todoCtx.tasks);
   log(
     "  → 配对成功 " + stat.matched + " 组，新建 " +
     (pairs.filter((p) => p.isNew).length + pairs.filter((p) => p.isNewFromTodo).length) +
@@ -928,6 +1043,12 @@ async function main() {
   );
 
   await runSync(pairs, todoCtx, baseline);
+
+  // ★ ★★ 子任务同步（★ 独立一轮，★ 扫全部任务 ★）★★
+  if (!ONLY_PULL && !ONLY_PUSH) {
+    log("【3.5/5】同步子任务…");
+    await syncAllSubtasks(notionData.all, todoCtx);
+  }
 
   if (!DRY) {
     // ★ ★ 写基线：★ 文件 + Notion 两边都写 ★★
