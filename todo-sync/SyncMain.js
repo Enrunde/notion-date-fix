@@ -223,15 +223,41 @@ function buildPairs(notionRows, todoTasks) {
   }
 
   // ★ 第二轮：★ 没 ID 的，★ 按标题找（★ 唯一可能出错的点 ★）★★
+  // ★ ★★★ 【★ 2026-11-08 修：★ 同名任务要按【日期】再筛一次 ★★★】★★
+  // ★ 问题：★ Notion 每天都有「冥想」「喝水」这类同名任务 ★
+  // ★       ★ To Do 里也有同名但不同日期的 ★
+  // ★       ★ 原来只按标题找，★ 会把【今天的】配到【昨天的那条】★★
+  // ★       ★ 结果：★ 今天的任务在 To Do 里【根本不存在】，★ 提醒也推错了对象 ★★
+  // ★ 修法：★ 候选里优先选【日期相同】的；★ 没有才退回按唯一性判断 ★
   for (const page of notionRows) {
     const n = readNotionTask(page);
     if (n.todoId && byTodoId.has(n.todoId)) continue;
     if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
     const cands = byTitle.get(C.norm(n.title)) || [];
     const free = cands.filter((t) => !usedTodo.has(t.id));
-    if (free.length === 1) {
-      pairs.push({ notion: n, todo: free[0], page, matchedBy: "title" });
-      usedTodo.add(free[0].id);
+
+    // ★ ★ 优先：★ 日期相同的候选 ★ ★
+    const nDay = n.due ? C.bjDay(n.due, false) : "";
+    let hit = null;
+    if (nDay) {
+      const sameDay = free.filter((t) => {
+        if (!t.dueDateTime) return false;
+        return C.bjDay(t.dueDateTime.dateTime, true) === nDay;
+      });
+      if (sameDay.length === 1) hit = sameDay[0];
+      else if (sameDay.length > 1) hit = sameDay[0];   // ★ 同日同名多条 → 取第一条 ★
+    }
+    // ★ 退回：★ 只有一个候选时才敢配（★ 避免配错 ★）★★
+    if (!hit && free.length === 1) hit = free[0];
+
+    if (hit) {
+      pairs.push({
+        notion: n,
+        todo: hit,
+        page,
+        matchedBy: nDay && C.bjDay(hit.dueDateTime?.dateTime || "", true) === nDay ? "title+date" : "title",
+      });
+      usedTodo.add(hit.id);
     }
   }
 
@@ -277,7 +303,7 @@ function notionToTodoTask(n) {
   if (m.importance.map[n.importance]) t.importance = m.importance.map[n.importance];
 
   // ★ ★ 到期日：★ Graph 只有【日期粒度】★★
-  // ★ ⇒ ★ 设成当天 23:59:59，★ 具体时刻放 reminderDateTime ★★
+  // ★ ⇒ ★ 设成当天中午 12:00（★ ★ 不能用 23:59:59，★ 会跨天 ★★）★★
   const due = C.toGraphDate(n.due, true);
   if (due) t.dueDateTime = due;
 
@@ -367,6 +393,24 @@ function mergePair(pair, baseline) {
       // ★ ★ 因为 To Do 的 dueDateTime 只有【日期粒度】★★
       cmp: "date",
     },
+    {
+      // ★ ★★★ 提醒时刻（★ 纳入三方合并 ★）★★★ ★
+      // ★ ★ 为什么单独列一个字段：★★
+      // ★   提醒【必须按【时刻】比】，★ 不能按天比（★ 15:00 和 16:00 是不同的提醒 ★）★★
+      // ★   ★ 而且它要进基线，★ 否则每次同步都重判「要改」★★
+      name: "reminder",
+      // ★ ★ Notion 侧：★ 「提醒时间」优先，★ 否则用「日期」的时刻 ★
+      // ★ ★ 统一转成【北京时间】的 "YYYY-MM-DDTHH:mm" ★
+      nVal: n && n.reminder ? C.bjMoment(n.reminder.dateTime, false) : null,
+      // ★ ★ To Do 侧：★ Graph 返回 UTC（★ 且不带 Z ★）★ → ★ 必须转北京时间 ★
+      // ★ ★ 【★ 关键：★ 不能直接截字符串，★ 否则拿到的还是 UTC 值 ★】★★
+      tVal:
+        t && t.reminderDateTime
+          ? C.bjMoment(t.reminderDateTime.dateTime, true)
+          : null,
+      // ★ ★ 提醒要按【时刻】比，★ 所以要转成北京时间再比 ★
+      cmp: "reminder",
+    },
   ];
 
   const pushPatch = {};
@@ -395,9 +439,13 @@ function mergePair(pair, baseline) {
 
     // ★ 需要改 To Do ★
     // ★ ★ 日期要按【时刻】判断是否需要改，★ 不能比字符串 ★★
+    // ★ ★ 提醒两侧都已是【北京时间】格式（★ "YYYY-MM-DDTHH:mm" ★）★★
+    // ★ ★ → 所以比较时两边都按 Notion 侧解析（★ isGraph=false ★）★★
     const needPush =
       f.cmp === "date"
         ? !C.sameDate(f.tVal, m.value)
+        : f.cmp === "reminder"
+        ? !C.sameMoment(f.tVal, m.value, false, false)
         : f.tVal !== m.value;
     if (m.action === "push" && needPush) {
       const mm = C.FIELD_MAP[f.name === "title" ? "title" : f.name];
@@ -409,19 +457,34 @@ function mergePair(pair, baseline) {
       else if (f.name === "due")
         // ★ ★★ 【★ Graph 的 dueDateTime 只有【日期粒度】★★】★★
         // ★ 微软官方："POST/PATCH 始终忽略 dueDateTime 的时间部分"★★
-        // ★ ⇒ ★ due 设成当天 23:59:59，★ 具体时刻放 reminderDateTime ★★
+        // ★ ⇒ ★ due 设成当天中午 12:00（★ ★ 不能用 23:59:59 ★★）★★
+        // ★ ★ 23:59:59 → Graph 存 UTC 15:59:59 → 取整成 16:00 → ★ 换回北京跨天 ★★
+        // ★ ★ → To Do 里到期日会【比 Notion 晚一天】★★
         pushPatch.dueDateTime = m.value
           ? {
-              dateTime: String(m.value).slice(0, 10) + "T23:59:59",
+              dateTime: String(m.value).slice(0, 10) + "T12:00:00",
               timeZone: "China Standard Time",
             }
           : null;
+      else if (f.name === "reminder")
+        // ★ ★★ 提醒时刻（★ ★ 这才是用户真正要的 ★ ★）★★
+        // ★ ★ reminderDateTime 和 isReminderOn 必须【成对】设置 ★★
+        // ★ ★ m.value 是【北京时间】的 "YYYY-MM-DDTHH:mm" ★★
+        pushPatch.reminderDateTime = m.value
+          ? {
+              dateTime: String(m.value).slice(0, 16) + ":00",
+              timeZone: "China Standard Time",
+            }
+          : null;
+        pushPatch.isReminderOn = !!m.value;
     }
     // ★ 需要改 Notion ★
     // ★ ★ 日期同样按【时刻】判断 ★★
     const needPull =
       f.cmp === "date"
         ? !C.sameDate(f.nVal, m.value)
+        : f.cmp === "reminder"
+        ? !C.sameMoment(f.nVal, m.value, false, false)
         : f.nVal !== m.value;
     if (m.action === "pull" && needPull) {
       if (f.name === "title")
@@ -442,43 +505,36 @@ function mergePair(pair, baseline) {
             start: mergeDueWithTime(m.value, pair.notion.due),
           },
         };
+      else if (f.name === "reminder")
+        // ★ ★ 拉回 Notion：★ 写进「提醒时间」属性 ★★
+        // ★ ★ 若「提醒时间」为空（★ 常见情况 ★），★ 就写进【日期】的时刻 ★★
+        // ★ ★ 否则用户会看到一个没有时刻的日期 ★★
+        {
+          const bj = String(m.value || "");
+          const hasTime = /T\d{2}:\d{2}/.test(bj);
+          if (hasTime) {
+            const day = bj.slice(0, 10);
+            const hm = bj.slice(11, 16);
+            // ★ 有「提醒时间」属性 → 写进去 ★
+            if (pair.notion.reminderRaw) {
+              pullProps[C.FIELD_MAP.reminder.notion] = {
+                date: { start: day + "T" + hm + ":00+08:00" },
+              };
+            } else {
+              // ★ 没有「提醒时间」属性 → 写进【日期】的时刻 ★★
+              pullProps[C.FIELD_MAP.due.notion] = {
+                date: { start: day + "T" + hm + ":00+08:00" },
+              };
+            }
+          }
+        }
     }
   }
 
-  // ════════════════════════════════════════════
-  // ★ ★★ 提醒（★ 这是用户真正要的功能 ★）★★
-  // ════════════════════════════════════════════
-  // ★ ★ 逻辑：★
-  // ★   ① Notion 侧算出提醒时刻（★ 「提醒时间」优先，★ 否则用「日期」的时刻 ★）★★
-  // ★   ② To Do 侧已有提醒 → ★ 保留（★ 用户可能在 To Do 里自己调过 ★）★★
-  // ★   ③ To Do 侧没有提醒 → ★ 按 Notion 的设置 ★
-  // ★ ★ 关键：★ reminderDateTime 和 isReminderOn 必须【成对】设置 ★★
-  if (n && n.reminder) {
-    const tRem = t && t.reminderDateTime ? t.reminderDateTime.dateTime : "";
-    const tRemDay = tRem ? C.bjDay(tRem, true) : "";
-    const nRemDay = C.bjDay(n.reminder.dateTime, false);
-
-    if (!tRem) {
-      // ★ To Do 侧还没有提醒 → ★ 加上 ★
-      pushPatch.reminderDateTime = {
-        dateTime: n.reminder.dateTime,
-        timeZone: n.reminder.timeZone,
-      };
-      pushPatch.isReminderOn = true;
-      final.reminder = nRemDay;
-    } else if (tRemDay !== nRemDay) {
-      // ★ 提醒的【日期】不同 → ★ 改成 Notion 的 ★
-      pushPatch.reminderDateTime = {
-        dateTime: n.reminder.dateTime,
-        timeZone: n.reminder.timeZone,
-      };
-      pushPatch.isReminderOn = true;
-      final.reminder = nRemDay;
-    }
-  } else if (n && !n.reminder && t && t.reminderDateTime) {
-    // ★ Notion 侧没有提醒时刻，★ 但 To Do 侧有 → ★ 不动 ★
-    // ★ （★ 尊重用户在 To Do 里自己设的提醒 ★）★★
-  }
+  // ★ ★★ 提醒已在上面的【reminder 字段】里统一处理 ★★
+  // ★ ★★ （★ 2026-11-08 修：★ 原来这里有一段独立逻辑，★ 用 bjDay 按【天】比提醒 ★★
+  // ★ ★★  → ★ 15:00 和 16:00 被当成同一天 → ★ 改了不生效 ★★
+  // ★ ★★  → ★ 现在统一走 fields 里的 reminder 字段，★ 按【时刻】比 ★★）★★
 
   return { actions, pushPatch, pullProps, key, final };
 }
@@ -625,12 +681,22 @@ async function runSync(pairs, todoCtx, baseline) {
           status: pair.notion.status,
           importance: pair.notion.importance,
           due: C.normDate(pair.notion.due),
+          // ★ ★★ 必须记提醒时刻 ★★
+          // ★ 不记 → ★ 基线里没有这个字段 ★ → ★ hasBase=false ★
+          // ★ → ★ 每次同步都判「提醒要推」★ → ★ 反复重推 ★★
+          reminder: C.normDate(
+            pair.notion.reminderRaw || pair.notion.due || ""
+          ),
         };
         const tState = {
           title: pair.todo.title,
           status: pair.todo.status,
           importance: pair.todo.importance,
           due: C.normDate(pair.todo.dueDateTime ? pair.todo.dueDateTime.dateTime : ""),
+          // ★ ★★ To Do 侧的提醒时刻 ★★
+          reminder: C.normDate(
+            pair.todo.reminderDateTime ? pair.todo.reminderDateTime.dateTime : ""
+          ),
         };
 
         // ★ ★ 用合并结果覆盖成【同步后的最终值】★★
@@ -639,6 +705,11 @@ async function runSync(pairs, todoCtx, baseline) {
         if (final.status !== undefined) nState.status = final.status;
         if (final.importance !== undefined) nState.importance = final.importance;
         if (final.due !== undefined) nState.due = C.normDate(final.due);
+        // ★ ★★ 提醒时刻（★ 合并后的最终值 ★）★★
+        // ★ ★ 必须记，★ 否则基线里没有这个键 → ★ hasBase=false ★
+        // ★ ★ → ★ 每次同步都判「提醒要改」→ ★ 反复重推 ★★
+        if (final.reminder !== undefined)
+          nState.reminder = C.normDate(final.reminder);
         // ★ To Do 侧的最终值（★ 推送时改的是 To Do ★）★★
         if (final.title !== undefined) tState.title = final.title;
         if (final.status !== undefined)
@@ -646,6 +717,9 @@ async function runSync(pairs, todoCtx, baseline) {
         if (final.importance !== undefined)
           tState.importance = C.FIELD_MAP.importance.map[final.importance] || tState.importance;
         if (final.due !== undefined) tState.due = C.normDate(final.due);
+        // ★ ★★ To Do 侧的提醒最终值 ★★
+        if (final.reminder !== undefined)
+          tState.reminder = C.normDate(final.reminder);
 
         C.setBaseline(baseline, m.key, nState, tState, {
           nT: Date.parse(pair.notion.lastEdited || 0),
