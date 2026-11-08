@@ -292,6 +292,75 @@ class TodoClient {
     );
     return true;
   }
+
+  // ══════════════════════════════════
+  // ★ 清单项（★ 子任务 ★）
+  // ══════════════════════════════════
+  // ★ ★★ Notion 正文里的 to_do 块 ↔ To Do 的 checklistItems ★★
+  // ★ ★★ To Do 原生支持清单项，★ 不用把子任务拆成独立任务 ★★
+
+  /** 读某任务的清单项 */
+  async checklistItems(listId, taskId) {
+    await this.ensureToken();
+    const out = [];
+    let path =
+      "/me/todo/lists/" + encodeURIComponent(listId) +
+      "/tasks/" + encodeURIComponent(taskId) + "/checklistItems";
+    while (path) {
+      const r = await this._req("GET", path);
+      out.push(...(r.value || []));
+      path = r["@odata.nextLink"]
+        ? r["@odata.nextLink"].replace(GRAPH, "")
+        : null;
+    }
+    // ★ ★★ 兼容：★ Graph 的清单项文本字段叫 displayName，★ 但有的接口返回 title ★★
+    // ★ 统一转成 title，★ 下游就不用管了 ★★
+    for (const it of out) {
+      if (!it.title && it.displayName) it.title = it.displayName;
+    }
+    return out;
+  }
+
+  /** 加一个清单项 */
+  async addChecklistItem(listId, taskId, title, isChecked) {
+    await this.ensureToken();
+    // ★ ★★ 字段名是 displayName（★ 不是 title ★）★★
+    // ★ Graph 的 checklistItem 用 displayName，★ 用 title 会报：★★
+    // ★   "The property 'displayName' is required when creating a checklist item" ★★
+    const body = { displayName: title };
+    if (isChecked !== undefined && isChecked !== null) {
+      body.isChecked = !!isChecked;
+    }
+    return await this._req(
+      "POST",
+      "/me/todo/lists/" + encodeURIComponent(listId) +
+        "/tasks/" + encodeURIComponent(taskId) + "/checklistItems",
+      body
+    );
+  }
+
+  /** 改一个清单项（★ 主要是改勾选状态 ★） */
+  async updateChecklistItem(listId, taskId, itemId, patch) {
+    await this.ensureToken();
+    return await this._req(
+      "PATCH",
+      "/me/todo/lists/" + encodeURIComponent(listId) +
+        "/tasks/" + encodeURIComponent(taskId) +
+        "/checklistItems/" + encodeURIComponent(itemId),
+      patch
+    );
+  }
+
+  /** 删一个清单项 */
+  async deleteChecklistItem(listId, taskId, itemId) {
+    await this.ensureToken();
+    return await this._req(
+      "DELETE",
+      "/me/todo/lists/" + encodeURIComponent(listId) +
+        "/tasks/" + encodeURIComponent(taskId) +
+        "/checklistItems/" + encodeURIComponent(itemId)
+    );
+  }
 }
 
 module.exports = { TodoClient, GRAPH, CRED_FILE };
