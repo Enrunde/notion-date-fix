@@ -29,6 +29,7 @@ jobs:
           node-version: '24'
 
       - name: 执行同步
+        working-directory: todo-sync
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           MS_REFRESH_TOKEN: ${{ secrets.MS_REFRESH_TOKEN }}
