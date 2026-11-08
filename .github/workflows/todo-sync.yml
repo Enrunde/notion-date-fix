@@ -57,6 +57,7 @@ jobs:
       # ═══════════════════════════════════════════
       # ★ 为什么不用 cron-job.org：★
       #   ① ★ 它的注册页服务端报错，★ 用户试了两小时注册不上 ★
+      #      （★ CloudFront 直接挡 POST，★ 不是用户填错 ★）★★
       #   ② ★ GitHub 自带的 cron 实测只延迟 1-2 分钟 ★（★ 而另一个用固定时刻的 workflow 延迟 30-45 分钟 ★）★★
       #   ③ ★ 自续链不依赖任何第三方，★ 不用注册、★ 不用把 Token 交给第三方 ★★
       #
@@ -64,19 +65,19 @@ jobs:
       #   ★ GITHUB_TOKEN 触发的 workflow_dispatch 【不会】创建新 run（★ 官方防递归机制 ★）★★
       #   → ★ 所以用存起来的 PAT（★ 有 workflow scope ★）★★
       #
-      # ★ 为什么要有 sleep 55：★
-      #   ★ 不 sleep 就是「跑完立刻再跑」，★ 会把 Actions 分钟数烧光 ★
-      #   ★ 而且★ 用户要的「准点」是分钟级，★ 55 秒足够 ★★
-      - name: 等待 55 秒（★ 让出这一分钟 ★）
+      # ★ 为什么 sleep 42：★
+      #   ★ 实测：★ 同步本身约 18 秒 + sleep 55 = ★ 间隔 73 秒 ★★
+      #   ★ 改成 42 → ★ 18 + 42 = 60 秒 ★★ → ★ 正好每分钟一次 ★★
+      #   ★ 不 sleep 的话就是「跑完立刻再跑」，★ 会把 Actions 分钟数烧光 ★
+      - name: 等待 42 秒（★ 让出这一分钟 ★）
         if: success()
-        run: sleep 55
+        run: sleep 42
 
       - name: 触发下一次（★ 自续链 ★）
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          set -e
           echo "→ 触发下一次同步…"
           CODE=$(curl -s -o /tmp/disp.out -w "%{http_code}" -X POST \
             -H "Authorization: token $GH_TOKEN" \
