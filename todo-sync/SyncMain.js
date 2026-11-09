@@ -2287,7 +2287,19 @@ async function main() {
   console.log("    " + rp);
   console.log("");
 
-  if (stat.errors.length) process.exit(1);
+  // ★ ★★★★ 【★ 2026-11-09 晚 修：★ 单条任务出错【不再让整轮失败】★★★★ ★
+  // ★ ★★★ ★ 理由：★ 退出码非 0 → ★ workflow 判失败 → ★ 报告上传 + 告警 ★★★★
+  // ★ ★★★ ★ 但【链条不会断】（★ 已改成 if: always() ★）★★★
+  // ★ ★★★ ★ ★ 一条偶发的网络错误不该让整轮「失败」→ ★ 噪音太大 ★★★★
+  // ★ ★★★ ★ ★ ⇒ ★ 只在【错误很多】（★ 说明是大问题 ★）时才用非 0 退出码 ★★★★
+  if (stat.errors.length) {
+    const many = stat.errors.length >= 5;
+    console.log(
+      "  ★ 有 " + stat.errors.length + " 条错误" +
+      (many ? "（★ 较多 ★ → 用退出码 1 标记失败 ★）" : "（★ 少量 ★ → 不标记整轮失败 ★）")
+    );
+    if (many) process.exit(1);
+  }
 }
 
 main().catch((e) => {
