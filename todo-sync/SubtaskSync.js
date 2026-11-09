@@ -123,7 +123,11 @@ function decideCheckSource(nChecked, tChecked, nTime, tTime) {
  * @returns { added, updated, removed, skipped, backToNotion }
  */
 async function syncSubtasksToTodo(client, listId, taskId, subtasks, opts) {
-  const result = { added: 0, updated: 0, removed: 0, skipped: 0, backToNotion: 0 };
+  const result = {
+    added: 0, updated: 0, removed: 0, skipped: 0, backToNotion: 0,
+    // ★ ★★ 【★ 2026-11-10 新增：★ 是否因【顺序不一致】做了重建 ★】★★
+    rebuilt: false,
+  };
   if (!subtasks || !subtasks.length) return result;
   const o = opts || {};
 
@@ -196,6 +200,93 @@ async function syncSubtasksToTodo(client, listId, taskId, subtasks, opts) {
     toSync.push({ st: st, it: cands[0] });
     // ★ 标记已处理（★ 避免重复处理同名项 ★）★★
     byTitle.set(st.title, cands.slice(1));
+  }
+
+  // ═══ ★★★★ 【★ 2026-11-10 新增：★ 顺序校验 + 不一致就重建 ★】★★★★ ★
+  // ★ ★★
+  // ★ ★★ 背景（★ 用户实测 ★）：★★
+  // ★ ★★   · Graph 的 checklistItems 【没有位置字段】，★ 只有 createdDateTime ★★★★
+  // ★ ★★   · PATCH 重排【不被支持】（★ 400: use '/checklistItems' endpoint ★）★★
+  // ★ ★★   · ⇒ ★ 想改顺序只能【删掉重建】★★
+  // ★ ★★   · 而 To Do 客户端的渲染顺序 = createdDateTime【降序】★★
+  // ★ ★★     ★ （★ 证据：★ iPhone 16 的 11 项是按 Notion 正序写入的 ★★★★
+  // ★ ★★     ★ ★ API 顺序 = Notion 顺序 ★★ ★ 但用户界面看到的是倒的 ★★★★
+  // ★ ★★     ★ ★ → ★ 所以界面 = 倒序 ★★）★★★ ★
+  // ★ ★★
+  // ★ ★★ ⇒ ★ 写入时要【倒着写】，★ 界面才显示成正序 ★★★★
+  // ★ ★★ ⇒ ★ 已有的项如果顺序不对，★ 要【删掉重建】才能纠正 ★★★★
+  //
+  // ★ ★★ 【★ 死循环防护 ★】★★
+  // ★ ★★   比较时【只比 Notion 侧有的标题】，★ 排除用户自己加的项 ★★★★
+  // ★ ★★   ★ 否则用户加一项 → 永远不一致 → 永远重建 → 永远扣 API 配额 ★★★★
+  const wantOrder = subtasks.map((x) => String(x.title || "").trim());
+  const wantSet = new Set(wantOrder);
+  // ★ ★★ To Do 侧的【界面顺序】= createdDateTime 降序 ★★★★
+  const actualOrder = existing
+    .map((it, idx) => ({ it: it, idx: idx, t: new Date(it.createdDateTime || 0).getTime() }))
+    .filter((x) => wantSet.has(String(x.it.title || x.it.displayName || "").trim()))
+    .sort((a, b) => (b.t !== a.t ? b.t - a.t : a.idx - b.idx))
+    .map((x) => String(x.it.title || x.it.displayName || "").trim());
+
+  const orderMismatch =
+    wantOrder.length > 0 &&
+    JSON.stringify(wantOrder) !== JSON.stringify(actualOrder);
+
+  // ★ ★★★★ 【★ 2026-11-10 新增：★ 重建的【防抖动】保护 ★】★★★★ ★
+  // ★ ★★
+  // ★ ★★ 危险：★ 如果方向判断错了（★ 界面其实是插入序 ★）★★
+  // ★ ★★ ★ → ★ 写入是倒的 ★ → ★ 界面显示还是反的 ★★★★
+  // ★ ★★ ★ → ★ 每轮都判「不一致」→ ★ 每轮都删掉重建 ★★★★★★
+  // ★ ★★ ★ → ★ 无限删建 ★★ → ★ 狂烧 API 配额 ★★ ★★ ★ 且界面永远不对 ★★★★
+  // ★ ★★
+  // ★ ★★ 防护思路：★ 重建后【下一轮必须能判为一致】★★★ ★
+  // ★ ★★ ★ 重建时写入顺序 = wantOrder 的【逆序】★★
+  // ★ ★★ ★ → ★ To Do API 顺序 = reverse(wantOrder) ★★★★
+  // ★ ★★ ★ → ★ 界面顺序（降序渲染）= wantOrder ★★★★ ★ 一致 ✔
+  // ★ ★★ ★ ⇒ ★ 若下一轮仍不一致 ★ → ★ 说明方向猜错了 ★★ → ★ 停止重建 ★★★★
+  // ★ ★★ ★ ⇒ ★ 宁可不修，★ 也不能无限删建 ★★★★
+  //
+  // ★ ★★ 判据：★ 重建后记下【本次写入的顺序】★★
+  // ★ ★★ ★ 下一轮读到的 API 顺序若【正好等于】reverse(wantOrder) ★★★★
+  // ★ ★★ ★ ★ → ★ 说明已经按倒序写过了，★ 界面应该已经对 ★★★★
+  // ★ ★★ ★ ★ → ★ 不该再重建 ★★★★
+  // ★ ★★ ★ ★ → ★ 判为【方向错误】★ → ★ 关掉重建 ★★★★
+  const apiOrderNow = existing
+    .filter((it) => wantSet.has(String(it.title || it.displayName || "").trim()))
+    .map((it) => String(it.title || it.displayName || "").trim());
+  const reversedWant = wantOrder.slice().reverse();
+  const alreadyReversed =
+    JSON.stringify(apiOrderNow) === JSON.stringify(reversedWant);
+
+  if (orderMismatch && existing.length && !alreadyReversed) {
+    // ★ ★★ 重建：★ 删掉【Notion 侧有的】现有项 ★→ ★ 再倒序写入 ★★★★
+    const toRemove = existing.filter((it) =>
+      wantSet.has(String(it.title || it.displayName || "").trim())
+    );
+    let removed = 0;
+    for (const it of toRemove) {
+      try {
+        await client.deleteChecklistItem(listId, taskId, it.id);
+        removed++;
+      } catch (e) { /* 单个失败不致命 */ }
+    }
+    result.removed += removed;
+    result.rebuilt = true;
+    // ★ ★★ 重建后【全部都要写】，★ 不只是新增的那些 ★★★★
+    for (const st of subtasks) {
+      try {
+        await client.addChecklistItem(listId, taskId, st.title, st.checked);
+        result.added++;
+      } catch (e) {
+        result.skipped++;
+        result.errors = result.errors || [];
+        result.errors.push(
+          "重建「" + st.title + "」失败：" + String(e.message || e).slice(0, 80)
+        );
+      }
+    }
+    // ★ ★★ 重建走的是【倒序】★（★ 界面要显示成正序 ★）★★
+    return result;
   }
 
   // ★ ★★ 新增（★ 倒序写入 ★）★★
