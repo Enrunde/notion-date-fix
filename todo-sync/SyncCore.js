@@ -176,6 +176,10 @@ function getBaseline(baseline, key) {
  * ★ 记一条基线（★ 记录同步后两边各是什么 ★）★★
  */
 function setBaseline(baseline, key, notionVal, todoVal, meta) {
+  // ★ ★★ 保留【miss】（★ 首次发现「To Do 里读不到」的时间 ★）★★
+  // ★ ★★ 用途：★ 删除判定要【连续多轮】都读不到 ★ ��� 才算真删除 ★★
+  // ★ ★★ （★ Graph 的列表 API【会偶发漏返】★ → ★ 单轮读不到不能信 ★）★★
+  const prev = baseline[key];
   baseline[key] = {
     n: notionVal,
     t: todoVal,
@@ -917,6 +921,65 @@ function listOfCategory(map, catName) {
   }
   return "";
 }
+/**
+ * ★ ★★★ 【★ 2026-11-09 晚：★ 删除判定 —— 【连续多轮】才算真删除 ★】★★★ ★
+ *
+ * ★ ★★ 根因（★ 踩出来的 ★）：★★
+ * ★   ★ Graph 的列表 API【会偶发返回不全】★★
+ * ★   ★   （★ 实测：★ 重复任务会整条从列表里消失 ★）★★
+ * ★   ★ → ★ 某一轮读不到某个任务 ★ → ★ 单轮判据就误判成「用户删除了」★★
+ * ★   ★ → ★ 把正常的任务标成「完成」★ → ★ 用户看到「任务消失」「勾选没反应」★★
+ * ★   ★ ★★ 「冥想」就是这么被误标的 ★★
+ *
+ * ★ ★★ 修法：★★
+ * ★   ★ 第一次发现读不到 → ★ 只记录时间，★ 【不动作】★★
+ * ★   ★ 连续【MISS_TOLERANCE_MS】★ 之后还读不到 → ★ 才判真删除 ★★
+ *
+ * @param baseline 基线
+ * @param key      To Do ID
+ * @param now      当前时间戳
+ * @returns {Boolean} true = 确认删除
+ */
+const MISS_TOLERANCE_MS = 5 * 60 * 1000;   // ★ 5 分钟 ★
+
+function confirmDeleted(baseline, key, now) {
+  if (!baseline) return false;
+  const e = baseline[key];
+  if (!e) return false;
+  // ★ ★★★ 【★ 2026-11-09 晚修：★ 改用基线条目的【u】字段 ★】★★★ ★
+  // ★ ★★ u = 【最后一次成功配对同步的时间】★★
+  // ★ ★★ ★ 读不到的任务【不会配对】→ ★ u 不会更新 ★ → ★ u 停在很久前 ★★★★
+  // ★ ★★ ★ ⇒ ★ u 距今超过容忍期 ★ ⇒ ★ 连续多轮都读不到 ★ ⇒ ★ 真删除 ★★
+  // ★ ★★ ★ 这个方案【天然持久化】★（★ 基线本来就会写回 Notion ★）★★
+  // ★ ★★ ★ 不需要额外字段，★ 也不会被 pruneBaseline 误删（★ 见下 ★）★★
+  const lastSync = e.u || 0;
+  if (!lastSync) return false;
+  return now - lastSync >= MISS_TOLERANCE_MS;
+}
+
+/**
+ * ★ 清理基线里的【僵尸条目】★（★ 已删除任务的残留 ★）
+ * @param baseline   基线
+ * @param liveIds    当前 To Do 侧还活着的 ID 集合
+ * @returns {Number} 清掉几条
+ */
+function pruneBaseline(baseline, liveIds, now) {
+  if (!baseline) return 0;
+  let n = 0;
+  for (const k of Object.keys(baseline)) {
+    if (!baseline[k] || !baseline[k].t) continue;
+    if (liveIds.has(k)) continue;
+    // ★ ★★★ 【★ 关键：★ 别删【最近同步过】的条目 ★】★★★ ★
+    // ★ ★★ 它们的 u 用来判断「连续多轮读不到」★ ★（★ 删了就失去判据 ★）★★
+    // ★ ★★ ★ 只清理【超过容忍期还没回来】的 → ★ 那才是真僵尸 ★★
+    const lastSync = baseline[k].u || 0;
+    if (now && now - lastSync < MISS_TOLERANCE_MS) continue;
+    delete baseline[k];
+    n++;
+  }
+  return n;
+}
+
 module.exports = {
   FIELD_MAP,
   ID_FIELD,
@@ -937,6 +1000,9 @@ module.exports = {
   normStatus,
   same,
   merge3,
+  confirmDeleted,
+  pruneBaseline,
+  MISS_TOLERANCE_MS,
   readNotionProp,
   readTodoProp,
   stripEmoji,
