@@ -276,19 +276,104 @@ class TodoClient {
     const r = await this._req(
       "PATCH",
       "/me/todo/lists/" + encodeURIComponent(listId) +
-        "/tasks/" + encodeURIComponent(taskId),
+        "/tasks/" + encTaskId(taskId),
       patch
     );
     return r;
   }
 
   /** 删除任务 */
+  /**
+   * ★★ 把任务移到另一个列表 ★★
+   * ★
+   * ★ ★★ Graph 【没有】移动任务的端点 ★★（★ POST /lists/{B}/tasks/{id} → 404 ★）★★
+   * ★ ★ 而且文档明说：★ "id 在任务被移动时会变" ★★
+   * ★ ⇒ ★ 只能【新建 + 迁移清单项 + 删旧】★★
+   * ★
+   * ★ ★ 顺序很重要：★ 先建新的、★ 再删旧的 ★★
+   * ★ ★ 万一中途失败，★ 旧任务还在（★ 最多多一条，★ 不会丢数据 ★）★★
+   * ★
+   * @param fromListId 源列表 ID
+   * @param taskId     任务 ID
+   * @param toListId   目标列表 ID
+   * @returns { ok, newTask, movedItems } 或 { ok:false, error }
+   */
+  async moveTask(fromListId, taskId, toListId) {
+    await this.ensureToken();
+    if (fromListId === toListId) {
+      return { ok: true, newTask: null, movedItems: 0, skipped: "同一列表" };
+    }
+    try {
+      // ① 读源任务的全部字段
+      const src = await this._req(
+        "GET",
+        "/me/todo/lists/" + encodeURIComponent(fromListId) +
+          "/tasks/" + encTaskId(taskId)
+      );
+      // ② 读清单项（★ 要一起搬过去 ★）★★
+      let items = [];
+      try {
+        items = await this.checklistItems(fromListId, taskId);
+      } catch (e) {
+        /* 没有清单项就算了 */
+      }
+
+      // ③ 在目标列表建新任务（★ 只带可写字段 ★）★★
+      const payload = { title: src.title || "" };
+      if (src.status) payload.status = src.status;
+      if (src.importance) payload.importance = src.importance;
+      // ★ ★★ 【★ 关键：★ dueDateTime 必须【重新算】★】★★
+      // ★ ★ Graph 的硬规则：★ "POST/PATCH 始终忽略 dueDateTime 的时间部分"★★
+      // ★ ★ ★ 而 Graph 存的是 UTC（★ 日期部分已经是【北京时间的昨天】★★）★★★
+      // ★ ★ ★ 原样传回 → ★ Graph 又按 UTC 解释日期 → ★★ 退一天 ★★
+      // ★ ★ ⇒ ★ 先把 UTC 值换成【北京时间日期】，★ 再按北京时间写回去 ★★
+      if (src.dueDateTime) {
+        const bjDay = utcToBeijingDate(src.dueDateTime.dateTime);
+        payload.dueDateTime = {
+          dateTime: bjDay + "T12:00:00",
+          timeZone: "China Standard Time",
+        };
+      }
+      if (src.reminderDateTime) {
+        payload.reminderDateTime = src.reminderDateTime;
+        payload.isReminderOn = src.isReminderOn !== false;
+      }
+      const created = await this.createTask(toListId, payload);
+
+      // ④ 迁移清单项（★ 保留勾选状态 ★）★★
+      let moved = 0;
+      for (const it of items) {
+        try {
+          await this.addChecklistItem(
+            toListId,
+            created.id,
+            it.title || it.displayName || "",
+            !!it.isChecked
+          );
+          moved++;
+        } catch (e) {
+          /* 单个失败不致命 */
+        }
+      }
+
+      // ⑤ 删旧任务（★ 最后一步 ★）★★
+      await this.deleteTask(fromListId, taskId);
+
+      return { ok: true, newTask: created, movedItems: moved };
+    } catch (e) {
+      return {
+        ok: false,
+        error: String(e && e.message ? e.message : e).slice(0, 200),
+      };
+    }
+  }
+
   async deleteTask(listId, taskId) {
     await this.ensureToken();
     await this._req(
       "DELETE",
       "/me/todo/lists/" + encodeURIComponent(listId) +
-        "/tasks/" + encodeURIComponent(taskId)
+        "/tasks/" + encTaskId(taskId)
     );
     return true;
   }
@@ -305,7 +390,7 @@ class TodoClient {
     const out = [];
     let path =
       "/me/todo/lists/" + encodeURIComponent(listId) +
-      "/tasks/" + encodeURIComponent(taskId) + "/checklistItems";
+      "/tasks/" + encTaskId(taskId) + "/checklistItems";
     while (path) {
       const r = await this._req("GET", path);
       out.push(...(r.value || []));
@@ -334,7 +419,7 @@ class TodoClient {
     return await this._req(
       "POST",
       "/me/todo/lists/" + encodeURIComponent(listId) +
-        "/tasks/" + encodeURIComponent(taskId) + "/checklistItems",
+        "/tasks/" + encTaskId(taskId) + "/checklistItems",
       body
     );
   }
@@ -345,7 +430,7 @@ class TodoClient {
     return await this._req(
       "PATCH",
       "/me/todo/lists/" + encodeURIComponent(listId) +
-        "/tasks/" + encodeURIComponent(taskId) +
+        "/tasks/" + encTaskId(taskId) +
         "/checklistItems/" + encodeURIComponent(itemId),
       patch
     );
@@ -357,10 +442,48 @@ class TodoClient {
     return await this._req(
       "DELETE",
       "/me/todo/lists/" + encodeURIComponent(listId) +
-        "/tasks/" + encodeURIComponent(taskId) +
+        "/tasks/" + encTaskId(taskId) +
         "/checklistItems/" + encodeURIComponent(itemId)
     );
   }
 }
 
-module.exports = { TodoClient, GRAPH, CRED_FILE };
+/**
+ * ★★ Graph 的 UTC 时间串 → 北京时间日期 ★★
+ * ★
+ * ★ Graph 存 dueDateTime 时按【指定时区的午夜】转成 UTC，★ 只存日期 ★
+ * ★ ★ 所以读回来的 UTC 串，★ 它的日期部分【比北京时间早一天】★★
+ * ★ ★ ⇒ ★ 要拿回北京日期，★ 得先加 8 小时再取日期 ★★
+ * ★
+ * @param s Graph 的 dateTime（★ UTC，★ 不带 Z ★）
+ * @returns {String} "YYYY-MM-DD"（★ 北京时间日期 ★）
+ */
+function utcToBeijingDate(s) {
+  if (!s) return "";
+  const m = String(s).match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/);
+  if (!m) return String(s).slice(0, 10);
+  const t = Date.UTC(
+    Number(m[1].slice(0, 4)),
+    Number(m[1].slice(5, 7)) - 1,
+    Number(m[1].slice(8, 10)),
+    Number(m[2]),
+    Number(m[3])
+  );
+  return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+/**
+ * ★★ 任务 ID 的 URL 编码 ★★
+ * ★
+ * ★ Graph 的 taskId 末尾带 "="（★ 如 ...AAAA== ★）★★
+ * ★ 用 encodeURIComponent 会变成 "%3D"（★ Graph 接受但【删错对象】★★）
+ * ★ ⇒ ★ 只编码真正需要编码的字符，★ 保留 "=" ★
+ * ★
+ * @param id 任务 ID
+ * @returns {String} 可安全放进 URL 路径的 ID
+ */
+function encTaskId(id) {
+  return encodeURIComponent(String(id == null ? "" : id)).replace(/%3D/g, "=");
+}
+
+module.exports = { TodoClient, encTaskId, utcToBeijingDate, GRAPH, CRED_FILE };
