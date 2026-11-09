@@ -8,13 +8,24 @@ name: Notion 重复任务日期自动修正
 #   ③ 一次跑可能落在生成之后、也可能落在生成中间 → 漏掉后面生成的 ★
 #   → 三次兜底：01:10 修正早批、03:10 修正中批、05:10 收尾 ★
 #   ★ 脚本本身幂等 → 多跑几次不会重复改 ★
+#
+# ★ ★★★ 【★ 2026-11-10 重新启用 ★】★★★ ★
+# ★ ★★ 原因（★ 用户实测确认 ★）：★★
+# ★ ★★   · To Do 推送带提醒的任务到 Notion → ★ 只能带【时间】★ → ★ 挂不上闹钟图标 ★★
+# ★ ★★   · Notion 设置的提醒时间 → 推送到 To Do → ★ 完全正常 ★★
+# ★ ★★   · ⇒ ★ 带提醒的任务只能从 Notion 侧做 ★★
+# ★ ★★   · 而 Notion 的重复模板生成任务时，★ 日期格会【冻结】★★
+# ★ ★★     → ★ 必须靠本脚本把日期修正回「生成当天 + 原时刻」★★
+# ★ ★★
+# ★ ★★ 与 To Do 同步的分工（★ 按【主控权】划清 ★）：★★
+# ★ ★★   · 日期【带时刻】（★ 有提醒 ★）→ ★ Notion 侧做的 → ★ 本脚本管 ★★
+# ★ ★★   · 日期【纯日期】+ 已被 To Do 接管 → ★ 日期归同步管 → ★ 本脚本跳过 ★★
+# ★ ★★ ★ ⇒ ★ 两边各管各的，★ 不会互相覆盖 ★★★★
 on:
   schedule:
     - cron: "10 17 * * *"   # 北京时间 01:10
     - cron: "10 19 * * *"   # 北京时间 03:10
     - cron: "10 21 * * *"   # 北京时间 05:10
-    # ★ ★★ Notion ↔ To Do 同步（★ 每 5 分钟 ★）★★
-    # ★ ★ 放在这个文件里，★ 是为了借用【已被 GitHub 调度器认领】的 workflow ★
   # 也能在网页上手动点一下跑
   workflow_dispatch:
 
@@ -24,6 +35,11 @@ permissions:
 
 jobs:
   fix:
+    # ★ ★★ 【★ 2026-11-10 新增：★ 暂停开关 ★】★★ ★
+    # ★ ★★ 仓库变量 SYNC_PAUSED=true → ★ date-fix 也停 ★★
+    # ★ ★★ ★ 用途：★ 调试 / 批量改数据时 ★★
+    # ★ ★★ ★ job 级 if 必须在 runs-on 【之前】★★
+    if: ${{ vars.SYNC_PAUSED != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -54,36 +70,3 @@ jobs:
             git commit -m "chore: 自动记录新发现的重复任务名"
             git push
           fi
-
-  # ════════════════════════════════════════════
-  # ★ Notion ↔ Microsoft To Do 双向同步（★ 每 5 分钟 ★）
-  # ════════════════════════════════════════════
-  todo-sync:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: 拉取代码
-        uses: actions/checkout@v5
-
-      - name: 设定 Node
-        uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-
-      - name: 执行同步
-        working-directory: todo-sync
-        env:
-          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
-          MS_REFRESH_TOKEN: ${{ secrets.MS_REFRESH_TOKEN }}
-          MS_CLIENT_ID: ${{ secrets.MS_CLIENT_ID }}
-          TODO_BASELINE_FILE: ${{ runner.temp }}/ToDo基线.json
-        run: node SyncMain.js --cloud
-
-      - name: 上传报告
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ToDo同步报告
-          path: ${{ runner.temp }}/ToDo同步报告.html
-          if-no-files-found: ignore
-          retention-days: 7
