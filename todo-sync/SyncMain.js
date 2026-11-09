@@ -140,17 +140,35 @@ async function readNotion() {
   stat.totalNotion = rows.length;
   log("  → 共 " + rows.length + " 条");
 
-  // ★ 只保留在同步范围内的状态（★ 默认只同步「未开始」「进行中」★★）
-  // ★ 已完成的任务是历史记录，★ 不同步到 To Do ★
+  // ★ ★★ 状态过滤（★ 2026-11-09 修 ★）★★
+  // ★ ★★ 原来：★ 状态不在名单里的【整个踢掉】★★
+  // ★ ★★ 后果：★ 你在 Notion 把任务勾成「完成」→ ★★ 它立刻退出同步范围 ★★
+  // ★ ★★      → ★ To Do 永远收不到这个变更（★ 用户反馈：勾了十几分钟没反应 ★）★★
+  //
+  // ★ ★★★ 正确的规则（★ 关键：★ 区分【要新建】和【要更新】★★★）★★
+  // ★   ① 【要新建到 To Do】→ ★ 只看状态（★ 已完成的历史记录不该新建 ★）★★
+  // ★   ② 【要更新已有的】→ ★★ 必须包含【刚变成完成】的任务 ★★
+  // ★      ★ 否则用户在 Notion 勾完成 → ★ To Do 收不到 ★★
+  // ★      ★ 判据：★ 有 ToDo ID（★ 说明以前同步过 ★）+ ★ 状态是「完成」★★
+  // ★      ★ → ★ 它要么本来就完成（★ 不用动 ★），★ 要么刚被勾（★ 要传 ★）★★
+  // ★      ★ ★★ 靠基线判断「有没有变」★ → ★ merge3 负责 ★★
   const filter = cfg.notionStatusFilter || [];
   let kept = rows;
   if (filter.length) {
     kept = rows.filter((page) => {
-      const st = C.readNotionProp(page.properties || {}, C.FIELD_MAP.status.notion);
+      const pr = page.properties || {};
+      const st = C.readNotionProp(pr, C.FIELD_MAP.status.notion);
+      const todoId = C.readNotionProp(pr, "ToDo ID");
+
+      // ★ ★ 已配对过（★ 有 ToDo ID ★）→ ★ 一律保留 ★
+      // ★ ★ ★ 不管什么状态，★ 都要参与同步（★ 否则勾完成传不过去 ★）★★
+      if (todoId) return true;
+
+      // ★ 未配对 → ★ 按状态筛（★ 只决定要不要【新建】★★）
       return filter.indexOf(st) >= 0;
     });
-    log("  → 范围内（" + filter.join("/") + "）：" + kept.length + " 条");
-    log("  → 跳过（★ 已完成的历史记录 ★）：" + (rows.length - kept.length) + " 条");
+    log("  → 范围内（" + filter.join("/") + " + 已配对）：" + kept.length + " 条");
+    log("  → 跳过（★ 未配对且已完成的历史记录 ★）：" + (rows.length - kept.length) + " 条");
   }
   // ★ ★★ 同时返回【全部】任务，★ 给子任务那一轮用 ★★
   // ★ ★★ 原因：★ 子任务勾选进度是持续的，★ 已完成的任务也要同步清单 ★★
@@ -214,45 +232,62 @@ function buildPairs(notionRows, todoTasks) {
     byTitle.get(k).push(t);
   }
 
+  // ★ ★★ 哪些 To Do ID 已经被某个 Notion 页面引用了 ★★
+  // ★ ★★ （★ 用来判断某个候选更可能是【今天】那条的对应项 ★）★★
+  const notionTodoIds = new Set();
+  for (const page of notionRows) {
+    const tid = C.readNotionProp(page.properties || {}, "ToDo ID");
+    if (tid) notionTodoIds.add(tid);
+  }
+
   const pairs = [];
   const usedTodo = new Set();
 
-  // ★ 第一轮：★ 有 ToDo ID 的直接配 ★
-  for (const page of notionRows) {
-    const n = readNotionTask(page);
-    if (n.todoId && byTodoId.has(n.todoId)) {
-      pairs.push({ notion: n, todo: byTodoId.get(n.todoId), page });
-      usedTodo.add(n.todoId);
-    }
-  }
+  // ══════════════════════════════════════════════════════════
+  //  ★★★ 【★ 2026-11-09 重排配对顺序 ★】★★
+  // ══════════════════════════════════════════════════════════
+  // ★★★ 为什么重排：★★
+  //   原来：★ 第一轮按 ID 配，★ 第二轮按标题配 ★
+  //   ★ ★★ 问题：★ Notion 每天一条同名任务（★ iPhone 16 / 冥想 / 喝水 ★）★★
+  //   ★ ★★       ★ 昨天那条有 ID → ★ 第一轮就把 To Do 里那条【占掉了】★★
+  //   ★ ★★       ★ 今天那条没 ID → ★ 第二轮没得配 → ★★ 只能【新建】★★
+  //   ★ ★★       ★ → ★ To Do 里出现重复任务 ★★
+  //   ★ ★★ 现在：★ 先按【标题+日期】配（★ 能配几条配几条 ★）★★
+  //   ★ ★★       ★ 再用 ID 兜底（★ 剩下的 ★）★★
+  // ══════════════════════════════════════════════════════════
 
-  // ★ 第二轮：★ 没 ID 的，★ 按标题找（★ 唯一可能出错的点 ★）★★
-  // ★ ★★★ 【★ 2026-11-08 修：★ 同名任务要按【日期】再筛一次 ★★★】★★
-  // ★ 问题：★ Notion 每天都有「冥想」「喝水」这类同名任务 ★
-  // ★       ★ To Do 里也有同名但不同日期的 ★
-  // ★       ★ 原来只按标题找，★ 会把【今天的】配到【昨天的那条】★★
-  // ★       ★ 结果：★ 今天的任务在 To Do 里【根本不存在】，★ 提醒也推错了对象 ★★
-  // ★ 修法：★ 候选里优先选【日期相同】的；★ 没有才退回按唯一性判断 ★
-  for (const page of notionRows) {
+  // ★ 第一轮：★ 按【标题 + 日期】配（★ 解决同名不同日期 ★）★★
+  // ★ ★ 逐个 Notion 任务找，★ 每个都能找到自己那天的 To Do 任务 ★★
+  const ordered = notionRows.slice().sort((a, b) => {
+    const ia = C.readNotionProp(a.properties || {}, "ToDo ID") ? 1 : 0;
+    const ib = C.readNotionProp(b.properties || {}, "ToDo ID") ? 1 : 0;
+    return ia - ib;   // ★ 有 ID 的排后面 ★
+  });
+
+  for (const page of ordered) {
     const n = readNotionTask(page);
-    if (n.todoId && byTodoId.has(n.todoId)) continue;
     if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
+
     const cands = byTitle.get(C.norm(n.title)) || [];
     const free = cands.filter((t) => !usedTodo.has(t.id));
+    if (!free.length) continue;
 
-    // ★ ★ 优先：★ 日期相同的候选 ★ ★
     const nDay = n.due ? C.bjDay(n.due, false) : "";
+
+    // ★ ★ 优先找【日期相同】的 ★ ★
     let hit = null;
     if (nDay) {
       const sameDay = free.filter((t) => {
         if (!t.dueDateTime) return false;
         return C.bjDay(t.dueDateTime.dateTime, true) === nDay;
       });
-      if (sameDay.length === 1) hit = sameDay[0];
-      else if (sameDay.length > 1) hit = sameDay[0];   // ★ 同日同名多条 → 取第一条 ★
+      if (sameDay.length) hit = sameDay[0];
     }
-    // ★ 退回：★ 只有一个候选时才敢配（★ 避免配错 ★）★★
-    if (!hit && free.length === 1) hit = free[0];
+    // ★ ★★ 【★ 2026-11-09 修：★ 没有同日的候选 → ★ 不配 ★】★★
+    // ★ ★★ 原因：★ Notion 每天一条同名任务，★ To Do 里可能只有一条 ★
+    // ★ ★★       ★ 日期不同就硬配 → ★ 今天的任务配到昨天那条 ★
+    // ★ ★★       ★ → ★ 今天的任务永远建不出来 ★★
+    // ★ ★★       ★ 日期不同 → ★ 留给【第二轮按 ID 配】★ 或 【第三轮新建】★★
 
     if (hit) {
       pairs.push({
@@ -265,10 +300,39 @@ function buildPairs(notionRows, todoTasks) {
     }
   }
 
+  // ★ 第二轮：★ 用【ToDo ID】兜底（★ 精确匹配 ★）★★
+  for (const page of notionRows) {
+    const n = readNotionTask(page);
+    if (n.todoId && byTodoId.has(n.todoId)) {
+      // ★ ★ 已经被第一轮配走了（★ 同一个 To Do 任务 ★）→ ★ 跳过 ★
+      if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
+      const t = byTodoId.get(n.todoId);
+      // ★ ★★ 【★ 2026-11-09 修：★ 已完成的历史记录 → ★ 让位给今天的 ★】★★
+      // ★ ★★ 原因：★ Notion 每天一条同名任务 ★
+      // ★ ★★       ★ 昨天那条（已完成）★ 占着 To Do 的任务 ★
+      // ★ ★★       ★ 今天那条就配不上了 → ★ 只能新建 ★★
+      // ★ ★★       ★ ★★ 正确做法：★ 历史记录让位，★ 今天那条用它的位置 ★★
+      if (usedTodo.has(t.id)) continue;   // ★ 已被别的 Notion 页面占了 ★
+      // ★ ★ 已完成 → ★ 不占用（★ 让位 ★）★★
+      if (n.status === "完成") continue;
+      pairs.push({ notion: n, todo: t, page, matchedBy: "id" });
+      usedTodo.add(t.id);
+    }
+  }
+
+  // ★ 第二轮：★ 没 ID 的，★ 按标题找（★ 唯一可能出错的点 ★）★★
+  // ★ ★★★ 【★ 2026-11-09：★ 已并入新的第一轮（标题+日期）★★】★★
+  // ★ ★★★ 【★ 2026-11-08 修：★ 同名任务要按【日期】再筛一次 ★★★】★★
+  // ★ ★★ 保留说明：★ 配对优先按【标题+日期】★★
+  // ★ ★★ 【★ 2026-11-09 修：★ 候选必须【排除已完成的】★★★】★★
+  // ★ ★★ 候选只取【未完成】的（★ completed 的排除掉 ★）★★
+
   // ★ 第三轮：★ Notion 有、To Do 没有 → 新建 ★
   for (const page of notionRows) {
     const n = readNotionTask(page);
     if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
+    // ★ ★ 已完成 → ★ 跳过（★ 历史记录不该在 To Do 里复活 ★）★★
+    if (n.status === "完成") continue;
     pairs.push({ notion: n, todo: null, page, isNew: true });
   }
 
@@ -616,6 +680,9 @@ async function runSync(pairs, todoCtx, baseline) {
             await nc.updatePage(pair.notion.pageId, {
               "ToDo ID": { rich_text: [{ text: { content: created.id } }] },
             });
+            // ★ ★★ 2026-11-09 修：★ 记下新建的任务 ★★
+            // ★ ★★ 否则子任务同步那轮拿不到它 → ★ 新任务的子任务不会同步 ★★
+            pair.todo = created;
             stat.created.push({ title, action: "新建到 To Do" });
           }
         }
@@ -755,26 +822,63 @@ async function runSync(pairs, todoCtx, baseline) {
  * ★ ★★ 成本控制：★★
  * ★   只有【有子任务】的任务才会真正写 To Do ★
  * ★   绝大多数任务没有子任务 → ★ 只是多读一次 Notion 块 ★★
+ *
+ * ★ ★★★ 【★ 2026-11-09 修：★ 改用【配对结果】而不是自己按 ID 找 ★★★】★★
+ * ★ ★★ 原来：★ 只处理【Notion 侧有 ToDo ID】的任务 ★★
+ * ★ ★★ 问题：★ ① 今天新建的任务（★ 还没回写 ID ★）★ 子任务不会同步 ★★
+ * ★ ★★       ② 昨天已完成的任务（★ 有 ID ★）★ 子任务会同步过去 ★★
+ * ★ ★★       → ★★ 在 To Do 里看到「今天的任务 + 昨天的子任务（已勾选）」★★
+ * ★ ★★ 现在：★ 用主流程算好的配对（★ pairs ★）★ ★ 配到哪条就同步到哪条 ★★
  */
-async function syncAllSubtasks(notionRows, todoCtx) {
+async function syncAllSubtasks(notionRows, todoCtx, pairs) {
   const { client, list } = todoCtx;
-  const byTodoId = new Map();
-  for (const t of todoCtx.tasks) byTodoId.set(t.id, t);
+
+  // ★ ★★ 建索引：★ Notion 页面 id → 配对到的 To Do 任务 ★
+  const pairedTodoByPage = new Map();
+  for (const pr of pairs || []) {
+    if (pr.notion && pr.todo) {
+      pairedTodoByPage.set(pr.notion.pageId, pr.todo);
+    }
+  }
 
   let checked = 0, changed = 0;
 
-  for (const page of notionRows) {
+  // ★ ★★ 【★ 2026-11-09 修：★ 只遍历【真正配对成功】的页面 ★】★★
+  // ★ ★★ 原因：★ Notion 每天一条同名任务，★ 遍历全部会【同一条 To Do 任务处理两次】★★
+  // ★ ★★       ★ → ★ 第二次看到「子任务已存在」→ ★ 不新增 ★
+  // ★ ★★       ★ → ★ 而且会把【今天】的子任务状态写成【昨天】的 ★★★
+  const pairedPages = (pairs || [])
+    .filter((pr) => pr.notion && pr.todo)
+    .map((pr) => pr.page)
+    .filter(Boolean);
+  // ★ ★ 加上没配对但有 ID 的（★ 兼容旧数据 ★）★★
+  // ★ ★★ 【★ 2026-11-09 修：★ 只加【未完成】的 ★】★★
+  // ★ ★★ 原因：★ 已完成的历史记录让位给今天的 ★★
+  for (const pg of notionRows) {
+    const tid = C.readNotionProp(pg.properties || {}, "ToDo ID");
+    const st = C.readNotionProp(pg.properties || {}, C.FIELD_MAP.status.notion);
+    if (tid && st !== "完成" && !pairedPages.some((x) => x.id === pg.id)) pairedPages.push(pg);
+  }
+
+  for (const page of pairedPages) {
     const p = page.properties || {};
-    const todoId = C.readNotionProp(p, "ToDo ID") || "";
-    if (!todoId || !byTodoId.has(todoId)) continue;   // ★ 没配对的不管 ★
     const title = C.readNotionProp(p, C.FIELD_MAP.title.notion) || "";
+
+    // ★ ★★ 取配对到的 To Do 任务 ★★
+    // ★ ★ 优先用配对结果；★ 没有就退回按 ToDo ID 找（★ 兼容旧数据 ★）★★
+    let td = pairedTodoByPage.get(page.id);
+    if (!td) {
+      const todoId = C.readNotionProp(p, "ToDo ID") || "";
+      if (!todoId) continue;
+      td = (todoCtx.tasks || []).find((t) => t.id === todoId);
+      if (!td) continue;
+    }
 
     try {
       const subs = await SUB.readNotionSubtasks(page.id);
       if (!subs.length) continue;
       checked++;
 
-      const td = byTodoId.get(todoId);
       if (DRY) {
         stat.subtasks.push({
           title,
@@ -786,6 +890,8 @@ async function syncAllSubtasks(notionRows, todoCtx) {
       // ★ ★★ 方向裁决需要时间戳 ★★
       // ★ Notion 侧：★ 页面最后编辑时间 ★
       // ★ To Do 侧：★ 任务最后修改时间 ★（★ 清单项本身没有时间戳 ★）★★
+      // ★ ★ 新建的任务没有 lastModifiedDateTime → ★ 传 undefined ★
+      // ★ ★（★ undefined 时 decideCheckSource 会认为「没时间」→ ★ 听 Notion 的 ★）★★
       const r = await SUB.syncSubtasksToTodo(
         client,
         list.id,
@@ -793,7 +899,7 @@ async function syncAllSubtasks(notionRows, todoCtx) {
         subs,
         {
           nTime: page.last_edited_time,
-          tTime: td.lastModifiedDateTime,
+          tTime: td.lastModifiedDateTime || null,
         }
       );
       if (r.added || r.updated || r.removed || r.backToNotion) {
@@ -1047,7 +1153,7 @@ async function main() {
   // ★ ★★ 子任务同步（★ 独立一轮，★ 扫全部任务 ★）★★
   if (!ONLY_PULL && !ONLY_PUSH) {
     log("【3.5/5】同步子任务…");
-    await syncAllSubtasks(notionData.all, todoCtx);
+    await syncAllSubtasks(notionData.all, todoCtx, pairs);
   }
 
   if (!DRY) {
