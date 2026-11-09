@@ -1729,7 +1729,19 @@ async function relocateAll(notionRows, todoCtx, baseline) {
   const tasksByList = {};
   for (const L of targets) {
     try {
-      tasksByList[L.displayName] = await client.tasks(L.id);
+      const ts = await client.tasks(L.id);
+      // ★ ★★★★ 【★ 2026-11-10 修：★ 必须给每条打上 _list / _listId 标记 ★】★★★★ ★
+      // ★ ★★★★ ★ 这是【类别 → 列表归位】一直不生效的根因 ★★★★ ★
+      // ★ ★★★★ ★ client.tasks() 返回的是【原始对象】，★ 不带 _list ★★★★
+      // ★ ★★★★ ★ 而下面搬移时用 src._list 去反查 fromList ★★★★ ★
+      // ★ ★★★★ ★ → ★ src._list 是 undefined ★ → ★ fromList 找不到 ★★★★★★
+      // ★ ★★★★ ★ → ★ 直接 continue ★ → ★ 归位轮【一条都搬不动】★★★★ ★
+      // ★ ★★★★ ★ 症状：★ Notion 类别改了，★ To Do 任务还在旧列表 ★★★★ ★
+      for (const t of ts) {
+        t._list = L.displayName;
+        t._listId = L.id;
+      }
+      tasksByList[L.displayName] = ts;
     } catch (e) {
       tasksByList[L.displayName] = [];
     }
@@ -2005,6 +2017,9 @@ async function syncAllSubtasks(notionRows, todoCtx, pairs) {
         {
           nTime: page.last_edited_time,
           tTime: td.lastModifiedDateTime || null,
+          // ★ ★★ 【★ 2026-11-10 新增：★ 子任务写入顺序开关 ★】★★ ★
+          // ★ ★★ true = ★ 倒序写入（★ 用于修正客户端界面的渲染顺序 ★）★★
+          reverseWrite: !!cfg.subtaskReverseWrite,
         }
       );
       // ★ ★★ 【★ 2026-11-10 新增：★ 子任务错误【要出现在报告里】★★ ★
