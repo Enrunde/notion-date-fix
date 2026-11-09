@@ -241,6 +241,9 @@ function readNotionTask(page) {
   // ★ 「提醒时间」属性优先，★ 没有就退回「日期」的时刻 ★
   out.reminderRaw = C.readNotionProp(p, C.FIELD_MAP.reminder.notion) || "";
   out.reminder = C.computeReminder(out.due, out.reminderRaw);
+  // ★ ★★★ 【★ 2026-11-09 新增：★ 重复规则（★ 只读镜像 ★）★★★ ★
+  // ★ 规则的真源在 To Do，★ Notion 侧只用来显示 ★
+  out.recurrenceText = C.readNotionProp(p, "重复规则") || "";
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 类别 ★】★★★ ★
   // ★ ★ Notion 的「类别」是 relation，★ 存的是「分类」库的页面 ID ★★
@@ -307,13 +310,21 @@ async function readTodo() {
       log("  ★ 读取列表「" + l.displayName + "」失败：" + String(e.message).slice(0, 80));
       continue;
     }
-    ts.forEach((t) => (t._list = l.displayName));
+    ts.forEach((t) => {
+      t._list = l.displayName;
+      // ★ ★★ 【★ 2026-11-09 新增：★ 把重复规则翻译成人话 ★】★★
+      // ★ 用途：★ 写到 Notion 的「重复规则」属性，★ 让用户一眼看出这是重复任务 ★
+      t._recurrenceText = C.describeRecurrence(t.recurrence);
+    });
     tasks.push(...ts);
     log("  → 列表「" + l.displayName + "」：" + ts.length + " 条");
   }
 
   stat.totalTodo = tasks.length;
   log("  → 共 " + tasks.length + " 条（" + targets.length + " 个列表）");
+  // ★ ★★ 重复任务统计（★ 给报告用 ★）★★
+  const recCount = tasks.filter((t) => isRecurring(t)).length;
+  if (recCount) log("  → 其中【重复任务】" + recCount + " 条（★ 由 To Do 管，★ 不推日期 ★）");
   return { client, list, listById, targets, tasks };
 }
 
@@ -576,12 +587,44 @@ function todoToNotionProps(t) {
   if (st) props[m.status.notion] = { status: { name: st } };
   const imp = m.importance.mapBack[t.importance];
   if (imp) props[m.importance.notion] = { select: { name: imp } };
+
+  // ★ ★★★ 到期日：★ 写【纯日期】★★ ★
+  // ★ Graph 的 dueDateTime 是【UTC 挂钟】，★ 存的是「北京时间午夜」★★
+  // ★   写 2026-11-21（北京时间）→ ★ Graph 存 UTC 2026-11-20T16:00 ★
+  // ★ ⇒ ★ 读回来加 8 小时才是北京日期 ★★
+  // ★ ★★★ 【★ 2026-11-09 修：★ 之前直接写 Graph 原值 ★】★★★ ★
+  // ★   → Notion 存成 "2026-11-20T16:00:00.000+00:00" ★
+  // ★   → ★★ 两个后果：★★
+  // ★      ① 日期部分【少一天】（★ Notion 里显示 11-20，★ 实际是 11-21 ★）★★
+  // ★      ② 多出一个【时刻】→ ★ Notion 显示成 "11月20日 16:00" ★★
+  // ★      ③ Notion 的【今日待办】按属性日期判定 → ★★ 今天的任务不显示 ★★
   if (t.dueDateTime && t.dueDateTime.dateTime) {
-    props[m.due.notion] = { date: { start: t.dueDateTime.dateTime } };
+    const day = C.graphDueToBjDay(t.dueDateTime.dateTime);
+    const val = C.notionDateValue(day);
+    if (val) props[m.due.notion] = { date: { start: val } };
   }
+
+  // ★ ★★★ 提醒：★ 写进【提醒时间】属性 ★★★ ★
+  // ★ Graph 的 reminderDateTime 是【真实瞬时】→ ★ 加 8 小时得北京时刻 ★
+  // ★ ★★ 【★ 2026-11-09 修：★ 之前完全没写提醒 ★】★★★ ★
+  // ★   → 「提醒时间」属性永远是 null → ★★ 提醒同步不到 Notion ★★
+  if (t.reminderDateTime && t.reminderDateTime.dateTime) {
+    const bj = C.graphReminderToBjMoment(t.reminderDateTime.dateTime);
+    const val = C.notionMomentValue(bj);
+    if (val) props[m.reminder.notion] = { date: { start: val } };
+  }
+
   props["ToDo ID"] = {
     rich_text: [{ text: { content: t.id } }],
   };
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ 重复规则 ★】★★★ ★
+  // ★ 用户说重复任务以后都在 To Do 设置 → ★ Notion 侧标出来，★ 一眼可辨 ★
+  if (t._recurrenceText) {
+    props["重复规则"] = {
+      rich_text: [{ text: { content: t._recurrenceText } }],
+    };
+  }
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 写入「类别」relation ★】★★★ ★
   // ★ ★ To Do 任务在哪个列表 → ★ 就属于哪个类别 ★★
@@ -595,21 +638,58 @@ function todoToNotionProps(t) {
 }
 
 /**
+ * ★★ 这条 To Do 任务是不是【重复任务】 ★★
+ *
+ * ★ ★★ 【★ 2026-11-09 新增 ★】★★★ ★
+ * ★ 用户说：★「以后重复任务与提醒我都可以在 To Do 设置」★★
+ * ★ ⇒ ★ 重复任务的规则以 To Do 为准，★ Notion 侧只做【镜像】★★
+ *
+ * ★ ★★ 关键约束（★ 实测 ★）：★★
+ * ★   Graph 对带 recurrence 的任务，★ PATCH dueDateTime 会被【忽略】★★
+ * ★   ⇒ ★ 重复任务的到期日只能由 To Do 自己滚动，★ 同步不能推 ★★
+ *
+ * @param t To Do 任务对象
+ * @returns {Boolean}
+ */
+function isRecurring(t) {
+  return !!(t && t.recurrence);
+}
+
+/**
  * ★★ 合并日期与时刻 ★★
- * ★ To Do 只有日期粒度，★ 所以拉回 Notion 时：
- * ★   日期用 To Do 的，★ 时刻保留 Notion 原有的 ★
- * ★ 例：★ To Do 给 "2026-11-09"，★ Notion 原本 "2026-11-08T11:00:00.000+08:00" ★
- * ★   → 结果 "2026-11-09T11:00:00.000+08:00" ★
+ *
+ * ★★★ 【★ 2026-11-09 重写 ★】★★★ ★
+ * ★ 以前：★ 日期用 To Do 的，★ 时刻保留 Notion 原有的 ★
+ * ★   ★★ 后果：★ Notion 日期里的那个时刻【其实是提醒时刻】★★
+ * ★        ★ → 日期带时刻 → Notion 今日待办筛选失灵 ★★
+ * ★        ★ → 而且提醒永远同步不到「提醒时间」属性 ★★
+ * ★
+ * ★ 现在：★ 【职责分离】★★
+ * ★   「日期」     = 【纯日期】★ 只管哪天到期 ★
+ * ★   「提醒时间」 = 【带时刻】★ 只管几点提醒 ★
+ * ★ ★ 两个属性各自独立，★ 不再互相污染 ★★
+ * ★ ★★ 写「提醒时间」时必须带 +08:00 偏移，★ 否则 Notion 按 UTC 显示 ★★
  */
 function mergeDueWithTime(newDay, notionDue) {
   if (!newDay) return null;
   const day = String(newDay).slice(0, 10);
-  const m = String(notionDue || "").match(/[T ](\d{2}):(\d{2})/);
-  // ★ ★ Notion 原本是纯日期（★ 或 00:00）★ → ★ 保持纯日期 ★★
-  // ★ ★ 原因：★ 00:00 会让 Notion 显示成 "2026-11-08T00:00:00.000+08:00"，★★
-  // ★ ★        ★ 而用户想要的只是 "2026-11-08" ★★
-  if (!m || (m[1] === "00" && m[2] === "00")) return day;
-  return day + "T" + m[1] + ":" + m[2] + ":00.000+08:00";
+
+  // ★ ★★★ 【★ 2026-11-09 改：★ 不再保留 Notion 原有的时刻 ★】★★★ ★
+  // ★ 「日期」只写纯日期，★ 时刻一律归「提醒时间」属性管 ★
+  // ★ ★★ 原因：★ 用户明确说「今日待办要能显示」，★★
+  // ★ ★★ 而 Notion 的今日筛选对【带时刻的日期】判定不可靠 ★★
+  return day;
+}
+
+/**
+ * ★★ 把提醒时刻写成 Notion「提醒时间」属性的值 ★★
+ *
+ * @param bjMoment 北京时刻（★ "YYYY-MM-DDTHH:mm" ★）
+ * @returns {Object} Notion date 属性值
+ */
+function notionReminderProp(bjMoment) {
+  const v = C.notionMomentValue(bjMoment);
+  return v ? { date: { start: v } } : null;
 }
 
 /**
@@ -639,11 +719,15 @@ function mergePair(pair, baseline) {
     },
     {
       name: "due",
-      // ★ ★ Notion 侧：★ 自带偏移（★ 按偏移解析 ★）★★
+      // ★ ★ Notion 侧：★ 按偏移解析，★ 取北京日期 ★★★
+      // ★ ★ 现在 Notion 侧统一存【纯日期】，★ 但历史数据可能带时刻 ★
+      // ★ ★ → ★ 两种都要能正确解析成北京日期 ★★
       nVal: n ? C.bjDay(n.due, false) : null,
-      // ★ ★ To Do 侧：★ Graph 返回 UTC（★ 且不带 Z，★ 要补 ★）★★
+      // ★ ★ To Do 侧：★ Graph 存的是「北京午夜」的 UTC 形态 ★★
+      // ★ ★ 【★ 2026-11-09 修：★ 改用专用函数 ★】★★
+      // ★ ★ 以前用 bjDay(t, true) → ★ 对【00:00 形态】的重复任务会算错一天 ★★
       tVal:
-        t && t.dueDateTime ? C.bjDay(t.dueDateTime.dateTime, true) : null,
+        t && t.dueDateTime ? C.graphDueToBjDay(t.dueDateTime.dateTime) : null,
       // ★ ★ 日期要按【天】比，★ 不能比时刻 ★
       // ★ ★ 因为 To Do 的 dueDateTime 只有【日期粒度】★★
       cmp: "date",
@@ -654,14 +738,15 @@ function mergePair(pair, baseline) {
       // ★   提醒【必须按【时刻】比】，★ 不能按天比（★ 15:00 和 16:00 是不同的提醒 ★）★★
       // ★   ★ 而且它要进基线，★ 否则每次同步都重判「要改」★★
       name: "reminder",
-      // ★ ★ Notion 侧：★ 「提醒时间」优先，★ 否则用「日期」的时刻 ★
-      // ★ ★ 统一转成【北京时间】的 "YYYY-MM-DDTHH:mm" ★
+      // ★ ★ Notion 侧：★ 只认「提醒时间」属性 ★★★
+      // ★ ★ 【★ 2026-11-09 修：★ 不再从「日期」的时刻推断 ★】★★
+      // ★ ★ n.reminder 由 computeReminder 算出，★ 而 computeReminder 现在只认「提醒时间」★★
       nVal: n && n.reminder ? C.bjMoment(n.reminder.dateTime, false) : null,
-      // ★ ★ To Do 侧：★ Graph 返回 UTC（★ 且不带 Z ★）★ → ★ 必须转北京时间 ★
-      // ★ ★ 【★ 关键：★ 不能直接截字符串，★ 否则拿到的还是 UTC 值 ★】★★
+      // ★ ★ To Do 侧：★ Graph 的 reminderDateTime 是【真实瞬时】★★
+      // ★ ★ 【★ 2026-11-09 修：★ 改用专用函数 ★】★★
       tVal:
         t && t.reminderDateTime
-          ? C.bjMoment(t.reminderDateTime.dateTime, true)
+          ? C.graphReminderToBjMoment(t.reminderDateTime.dateTime)
           : null,
       // ★ ★ 提醒要按【时刻】比，★ 所以要转成北京时间再比 ★
       cmp: "reminder",
@@ -709,19 +794,33 @@ function mergePair(pair, baseline) {
         pushPatch.status = C.FIELD_MAP.status.map[m.value];
       else if (f.name === "importance" && C.FIELD_MAP.importance.map[m.value])
         pushPatch.importance = C.FIELD_MAP.importance.map[m.value];
-      else if (f.name === "due")
+      else if (f.name === "due") {
         // ★ ★★ 【★ Graph 的 dueDateTime 只有【日期粒度】★★】★★
-        // ★ 微软官方："POST/PATCH 始终忽略 dueDateTime 的时间部分"★★
-        // ★ ⇒ ★ due 设成当天中午 12:00（★ ★ 不能用 23:59:59 ★★）★★
-        // ★ ★ 23:59:59 → Graph 存 UTC 15:59:59 → 取整成 16:00 → ★ 换回北京跨天 ★★
-        // ★ ★ → To Do 里到期日会【比 Notion 晚一天】★★
-        pushPatch.dueDateTime = m.value
-          ? {
-              dateTime: String(m.value).slice(0, 10) + "T12:00:00",
-              timeZone: "China Standard Time",
-            }
-          : null;
-      else if (f.name === "reminder")
+        // ★ 微软官方：★ POST/PATCH 始终忽略 dueDateTime 的时间部分 ★
+        // ★ ⇒ ★ 按【指定时区的午夜】存 → ★ 传 CST 时区就存北京零点 ★
+        // ★ ★ 【★ 2026-11-09 修：★ 12:00 → 00:00 ★】★★
+        // ★   ★ 因为 Graph 本来就取午夜，★ 传 12:00 反而语义含混 ★
+        //
+        // ★ ★★ 【★ 2026-11-09 修：★ 重复任务的 due 【改不了】★★ ★★
+        // ★   ★ 实测：★ 对带 recurrence 的任务 PATCH dueDateTime 会被【忽略】★★
+        // ★   ★ ⇒ ★ 重复任务的到期日由 To Do 自己管，★ 推了也没用 ★
+        // ★   ★ ⇒ ★ 直接跳过，★ 否则每轮都白推一次 ★★
+        if (isRecurring(t)) {
+          // ★ 重复任务：★ 不推 due ★
+          // ★ ★★ 但要在报告里记一笔，★ 让用户知道为什么不推 ★★
+          stat.skipped.push({
+            title: pair.notion ? pair.notion.title : "",
+            action: "重复任务：到期日由 To Do 自己管（★ Graph 不允许改重复任务的日期 ★）",
+          });
+        } else {
+          pushPatch.dueDateTime = m.value
+            ? {
+                dateTime: String(m.value).slice(0, 10) + "T00:00:00",
+                timeZone: "China Standard Time",
+              }
+            : null;
+        }
+      } else if (f.name === "reminder")
         // ★ ★★ 提醒时刻（★ ★ 这才是用户真正要的 ★ ★）★★
         // ★ ★ reminderDateTime 和 isReminderOn 必须【成对】设置 ★★
         // ★ ★ m.value 是【北京时间】的 "YYYY-MM-DDTHH:mm" ★★
@@ -751,39 +850,43 @@ function mergePair(pair, baseline) {
       else if (f.name === "importance")
         pullProps[C.FIELD_MAP.importance.notion] = { select: { name: m.value } };
       else if (f.name === "due")
-        // ★ ★ 拉回 Notion：★ To Do 只有日期粒度，★ 所以【只改日期，★ 保留 Notion 原有的时刻】★★
-        // ★ 例：★ Notion 原本是 2026-11-08T11:00，★ To Do 说 2026-11-08（同一天）★★
-        // ★     → 不该改（★ sameDate 已判定为同一天，★ 根本不会进这里 ★）★★
-        // ★     → 若 To Do 是 2026-11-09，★ 则只改日期部分，★ 时刻保留 11:00 ★★
+        // ★ ★ 拉回 Notion：★ 写【纯日期】★★
+        // ★ ★ 【★ 2026-11-09 修：★ 不再保留 Notion 原有的时刻 ★】★★
+        // ★ ★ 原因：★ ① 那个时刻其实是【提醒时刻】（★ 属于「提醒时间」属性 ★）★★
+        // ★ ★        ② 带时刻的日期会让 Notion 的【今日待办】筛选失灵 ★★
         pullProps[C.FIELD_MAP.due.notion] = {
           date: {
             start: mergeDueWithTime(m.value, pair.notion.due),
           },
         };
       else if (f.name === "reminder")
-        // ★ ★ 拉回 Notion：★ 写进「提醒时间」属性 ★★
-        // ★ ★ 若「提醒时间」为空（★ 常见情况 ★），★ 就写进【日期】的时刻 ★★
-        // ★ ★ 否则用户会看到一个没有时刻的日期 ★★
+        // ★ ★ 拉回 Notion：★ 写进【提醒时间】属性 ★★
+        // ★ ★ 【★ 2026-11-09 修：★ 不再回退到写「日期」的时刻 ★】★★
+        // ★ ★ 原因：★ 「日期」现在只管到期日，★ 时刻归「提醒时间」★★
+        // ★ ★       ★ 而且 Notion 库里【本来就有】「提醒时间」属性 ★★
         {
           const bj = String(m.value || "");
           const hasTime = /T\d{2}:\d{2}/.test(bj);
           if (hasTime) {
-            const day = bj.slice(0, 10);
-            const hm = bj.slice(11, 16);
-            // ★ 有「提醒时间」属性 → 写进去 ★
-            if (pair.notion.reminderRaw) {
-              pullProps[C.FIELD_MAP.reminder.notion] = {
-                date: { start: day + "T" + hm + ":00+08:00" },
-              };
-            } else {
-              // ★ 没有「提醒时间」属性 → 写进【日期】的时刻 ★★
-              pullProps[C.FIELD_MAP.due.notion] = {
-                date: { start: day + "T" + hm + ":00+08:00" },
-              };
-            }
+            pullProps[C.FIELD_MAP.reminder.notion] = notionReminderProp(bj);
           }
         }
     }
+  }
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ 同步「重复规则」★★ ★★★
+  // ★ 重复规则是【只读镜像】：★ 规则只存在于 To Do，★ Notion 侧只展示 ★
+  // ★ ⇒ ★ 只拉不推，★ 也不参与三方合并（★ 没有冲突可裁决 ★）★★
+  if (t && t._recurrenceText) {
+    const cur = n && n.recurrenceText ? n.recurrenceText : "";
+    if (cur !== t._recurrenceText) {
+      pullProps["重复规则"] = {
+        rich_text: [{ text: { content: t._recurrenceText } }],
+      };
+    }
+  } else if (n && n.recurrenceText) {
+    // ★ To Do 侧不再是重复任务了 → ★ 清掉 Notion 上的标记 ★
+    pullProps["重复规则"] = { rich_text: [{ text: { content: "" } }] };
   }
 
   // ★ ★★ 提醒已在上面的【reminder 字段】里统一处理 ★★
@@ -950,9 +1053,9 @@ async function runSync(pairs, todoCtx, baseline) {
           // ★ ★★ 必须记提醒时刻 ★★
           // ★ 不记 → ★ 基线里没有这个字段 ★ → ★ hasBase=false ★
           // ★ → ★ 每次同步都判「提醒要推」★ → ★ 反复重推 ★★
-          reminder: C.normDate(
-            pair.notion.reminderRaw || pair.notion.due || ""
-          ),
+          // ★ ★★ 【★ 2026-11-09 修：★ 只取「提醒时间」属性 ★】★★
+          // ★ ★★ 以前回退到「日期」的时刻，★ 那其实是【提醒时刻被污染在日期里】★★
+          reminder: C.normDate(pair.notion.reminderRaw || ""),
         };
         const tState = {
           title: pair.todo.title,
