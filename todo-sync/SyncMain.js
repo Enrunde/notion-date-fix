@@ -103,10 +103,15 @@ function log(s) {
 // ════════════════════════════════════════════
 // ★ 报告统计 ★
 // ════════════════════════════════════════════
+// ★ ★★ 【★ 2026-11-09 新增：★ 类别库缓存 ★】★★
+// ★ ★ 类别名 ↔ Notion 页面 ID 的双向表，★ 读任务时用来解 relation ★
+let catCache = { nameToId: {}, idToName: {} };
+
 const stat = {
   pushed: [],      // ★ 推到 To Do 的 ★
   pulled: [],      // ★ 拉回 Notion 的 ★
   created: [],     // ★ 新建的 ★
+  moved: [],       // ★ ★★ 列表迁移（★ 类别 ↔ 列表 ★）★★
   conflicts: [],   // ★ 冲突 ★
   skipped: [],     // ★ 跳过的 ★
   errors: [],      // ★ 出错的 ★
@@ -175,6 +180,51 @@ async function readNotion() {
   return { kept: kept, all: rows };
 }
 
+/**
+ * ★★ 读 Notion「分类」库，★ 建立【类别名 ↔ 页面 ID】双向表 ★★
+ * ★
+ * ★ Notion 的「类别」是 relation 属性，★ 存的只是页面 ID ★
+ * ★ 而 To Do 那边是列表名（★ 任务 / 收集 / 备忘 … ★）★★
+ * ★ ⇒ ★ 必须靠这张表把两边对上 ★★
+ * ★
+ * @returns { nameToId, idToName }
+ */
+async function loadCategories() {
+  const nameToId = {};
+  const idToName = {};
+  const dsId = String(cfg.notionCategoryDataSource || "").replace("collection://", "");
+  if (!dsId) {
+    log("  ★ 未配置 notionCategoryDataSource，★ 跳过类别读取 ★");
+    return { nameToId, idToName };
+  }
+  try {
+    const r = await nc.callApi(
+      "POST",
+      "data_sources/" + dsId + "/query",
+      { page_size: 100 },
+      "2025-09-03"
+    );
+    (r.results || []).forEach((p) => {
+      const pr = p.properties || {};
+      let title = "";
+      for (const k of Object.keys(pr)) {
+        if (pr[k].type === "title") {
+          title = (pr[k].title || []).map((x) => x.plain_text).join("");
+          break;
+        }
+      }
+      if (!title) return;
+      nameToId[title] = p.id;
+      idToName[p.id] = title;
+    });
+    log("  → 类别库：" + Object.keys(nameToId).length + " 个类别（" +
+      Object.keys(nameToId).join("/") + "）");
+  } catch (e) {
+    log("  ★ 读类别库失败：" + String(e.message).slice(0, 100));
+  }
+  return { nameToId, idToName };
+}
+
 /** ★ 读一条 Notion 任务的字段（★ 按映射表 ★）★★ */
 function readNotionTask(page) {
   const p = page.properties || {};
@@ -191,6 +241,17 @@ function readNotionTask(page) {
   // ★ 「提醒时间」属性优先，★ 没有就退回「日期」的时刻 ★
   out.reminderRaw = C.readNotionProp(p, C.FIELD_MAP.reminder.notion) || "";
   out.reminder = C.computeReminder(out.due, out.reminderRaw);
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ 类别 ★】★★★ ★
+  // ★ ★ Notion 的「类别」是 relation，★ 存的是「分类」库的页面 ID ★★
+  // ★ ★ 换成类别名，★ 才能和 To Do 的列表名对上 ★★
+  const relIds = C.readNotionProp(p, "类别") || [];
+  out.category = relIds.length ? (catCache.idToName[relIds[0]] || "") : "";
+  out.categoryId = relIds.length ? relIds[0] : "";
+
+  // ★ ★ 类别 → 该去哪个 To Do 列表 ★
+  // ★ ★ ★ 用【映射表】反查，★ 而不是硬编码 ★★
+  out.targetListName = C.listOfCategory(cfg.todoListCategoryMap || {}, out.category);
   return out;
 }
 
@@ -202,26 +263,64 @@ async function readTodo() {
   const client = new TodoClient();
   await client.ensureToken();
 
-  const list = await client.findList(cfg.todoListName);
-  if (!list) {
-    throw new Error(
-      "找不到 To Do 任务列表（" + (cfg.todoListName || "Tasks") + "）\n" +
-      "请先在 To Do 里建一个列表，★ 或改配置里的 todoListName ★"
-    );
-  }
-  cfg.todoListId = list.id;
-  log("  → 列表：" + list.displayName);
+  // ★ ★★ 【★ 2026-11-09 改：★ 读【所有】映射列表，★ 不只读默认那个 ★】★★
+  // ★ ★★ 原因：★ To Do 有 8 个列表（★ 任务/收集/备忘/购物/学习/习惯 … ★）★★
+  // ★ ★★       ★ 以前只读「任务」，★ 所以分类列表里的任务【完全没同步】★★
+  const allLists = await client.lists();
+  const map = cfg.todoListCategoryMap || {};
 
-  const tasks = await client.tasks(list.id);
+  // ★ 排除系统列表（★ Flagged Emails ★）和未在映射表里的列表 ★
+  // ★ ★ 未映射的列表（★ 如 ✅Todoist ★）→ ★ 不参与同步 ★★
+  const targets = allLists.filter((l) => {
+    // ★ 注意：★ 普通列表的 wellknownListName 是字符串 "none"（★ 不是空值 ★）★★
+    // ★ ★ 所以不能用 truthy 判断，★ 只排除真正的系统列表（★ Flagged Emails ★）★★
+    if (l.wellknownListName === "flaggedEmails") return false;
+    return !!C.categoryOfList(map, l.displayName);
+  });
+
+  // ★ 兜底：★ 映射表里写了但 To Do 里没有的列表 → ★ 报出来 ★
+  const foundNames = new Set(targets.map((l) => C.stripEmoji(l.displayName)));
+  for (const k of Object.keys(map)) {
+    if (!foundNames.has(C.stripEmoji(k))) {
+      log("  ★ 警告：★ 映射表里的「" + k + "」★ 在 To Do 里找不到对应列表 ★");
+    }
+  }
+
+  if (!targets.length) {
+    throw new Error("找不到任何可同步的 To Do 列表");
+  }
+
+  // ★ 默认列表（★ 优先用配置的 todoListName ★）★★
+  const list =
+    targets.find((l) => l.displayName === cfg.todoListName) || targets[0];
+  cfg.todoListId = list.id;
+
+  // ★ ★★ 读所有列表的任务，★ 每条打上 _list（★ 所属列表 ★）★★
+  const tasks = [];
+  const listById = new Map();
+  for (const l of targets) {
+    listById.set(l.id, l);
+    let ts = [];
+    try {
+      ts = await client.tasks(l.id);
+    } catch (e) {
+      log("  ★ 读取列表「" + l.displayName + "」失败：" + String(e.message).slice(0, 80));
+      continue;
+    }
+    ts.forEach((t) => (t._list = l.displayName));
+    tasks.push(...ts);
+    log("  → 列表「" + l.displayName + "」：" + ts.length + " 条");
+  }
+
   stat.totalTodo = tasks.length;
-  log("  → " + tasks.length + " 条");
-  return { client, list, tasks };
+  log("  → 共 " + tasks.length + " 条（" + targets.length + " 个列表）");
+  return { client, list, listById, targets, tasks };
 }
 
 // ════════════════════════════════════════════
 // ★ 三、配对（★ 靠 ToDo ID 字段，★ 不用标题 ★）★
 // ════════════════════════════════════════════
-function buildPairs(notionRows, todoTasks) {
+function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
   const byTodoId = new Map();
   for (const t of todoTasks) byTodoId.set(t.id, t);
 
@@ -231,6 +330,22 @@ function buildPairs(notionRows, todoTasks) {
     if (!byTitle.has(k)) byTitle.set(k, []);
     byTitle.get(k).push(t);
   }
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ Notion 侧的【标题+类别】索引 ★】★★★ ★
+  // ★ ★ 用途：★ 第四轮拉回时判断「Notion 是不是已经有这条了」★★
+  // ★ ★ ★ 必须用【全部】Notion 页面（含已完成），★ 否则会重复拉 ★★
+  const notionTitleCat = new Set();
+  for (const page of allNotionRows || notionRows) {
+    const pr = page.properties || {};
+    const st = C.readNotionProp(pr, C.FIELD_MAP.status.notion) || "";
+    if (st === "完成") continue;
+    const title = C.readNotionProp(pr, C.FIELD_MAP.title.notion) || "";
+    const relIds = C.readNotionProp(pr, "类别") || [];
+    const cat = relIds.length ? (catCache.idToName[relIds[0]] || "") : "";
+    notionTitleCat.add(C.norm(title) + "§" + cat);
+  }
+  const notionHasTitle = (title, cat) =>
+    notionTitleCat.has(C.norm(title) + "§" + (cat || ""));
 
   // ★ ★★ 哪些 To Do ID 已经被某个 Notion 页面引用了 ★★
   // ★ ★★ （★ 用来判断某个候选更可能是【今天】那条的对应项 ★）★★
@@ -269,8 +384,25 @@ function buildPairs(notionRows, todoTasks) {
     if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
 
     const cands = byTitle.get(C.norm(n.title)) || [];
-    const free = cands.filter((t) => !usedTodo.has(t.id));
+    let free = cands.filter((t) => !usedTodo.has(t.id));
     if (!free.length) continue;
+
+    // ★ ★★★ 【★ 2026-11-09 修：★ 按【类别对应列表】【严格】隔离 ★】★★★ ★
+    // ★ ★ 原因：★ 各列表里有大量同名任务（★ 「学习」列表 120 条「阅读专业书籍」★★）
+    // ★ ★       ★ 不按列表隔离 → ★ Notion 的「阅读《缠解论语》」可能配到「阅读专业书籍」★★
+    // ★ ★
+    // ★ ★★ 【★ 关键：★ 有类别时【只能】在该类别对应的列表里找 ★】★★
+    // ★ ★★ 找别的列表 → ★ 配到【错误列表】的任务 → ★ 归位又搬一次 → ★ 死循环 ★★
+    // ★ ★★ 找不到 → ★ 就不配（★ 留给第二轮按 ID 配 / 第三轮新建 ★）★★
+    if (n.targetListName) {
+      const inTarget = free.filter((t) => t._list === n.targetListName);
+      // ★ ★ 目标列表里有候选 → ★ 严格只用它们（★ 避免跨列表误配 ★）★★
+      // ★ ★ 目标列表里没有 → ★ 退回全部候选 ★
+      // ★ ★   ★ 原因：★ 任务还没归位（★ 在「任务」列表里 ★）★★
+      // ★ ★   ★ 这时配对 + 【归位逻辑】会把它搬到正确列表 ★★
+      // ★ ★   ★ 归位后会【回写 Notion 的 ID】→ ★ 下次就配到正确的那条了 ★★
+      if (inTarget.length) free = inTarget;
+    }
 
     const nDay = n.due ? C.bjDay(n.due, false) : "";
 
@@ -333,6 +465,19 @@ function buildPairs(notionRows, todoTasks) {
     if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
     // ★ ★ 已完成 → ★ 跳过（★ 历史记录不该在 To Do 里复活 ★）★★
     if (n.status === "完成") continue;
+    // ★ ★★★ 【★ 2026-11-09 修：★ 已有【同名】To Do 任务时不新建 ★】★★★ ★
+    // ★ ★★ 原因：★ 归位过程中（★ 任务还在【旧列表】里 ★）★ 第一轮可能配不上 ★
+    // ★ ★★       ★ 这时若新建 → ★ Notion 里会堆出一堆同名页面 ★★
+    // ★ ★★ 正确做法：★ 配给同名任务，★ 让【归位逻辑】去搬列表 ★★★
+    const sameTitle = (byTitle.get(C.norm(n.title)) || []).filter(
+      (t) => !usedTodo.has(t.id) && t.status !== "completed"
+    );
+    if (sameTitle.length) {
+      const hit = sameTitle[0];
+      pairs.push({ notion: n, todo: hit, page, matchedBy: "title" });
+      usedTodo.add(hit.id);
+      continue;
+    }
     pairs.push({ notion: n, todo: null, page, isNew: true });
   }
 
@@ -342,10 +487,43 @@ function buildPairs(notionRows, todoTasks) {
   // ★ 原因：★ 用户的 To Do 列表里通常有大量【自己的历史任务】★★
   // ★       ★ 拉回来会在 Notion 里凭空造一堆页面 ★★
   // ★ 什么时候才该开 true：★ 你确定 To Do 里多出来的都是 Notion 该有的 ★
+  //
+  // ★ ★★★ 【★ 2026-11-09 新增：★ pullCategoryActive ★】★★★ ★
+  // ★ ★ 分类列表（★ 收集/备忘/购物/学习/习惯 ★）里的【活跃任务】★★
+  // ★ ★ 要能拉到 Notion（★ 否则这些列表的任务【永远只存在于 To Do】★★）★★
+  // ★ ★ ★ 只拉【未开始/进行中】的 —— ★ 已完成的历史（★ 如「学习」列表 524 条 ★）★★
+  // ★ ★ ★ ★ 绝不拉，★ 否则 Notion 里会凭空多出几百个页面 ★★★
   if (cfg.pullUnknownToDo) {
     for (const t of todoTasks) {
       if (usedTodo.has(t.id)) continue;
       pairs.push({ notion: null, todo: t, isNewFromTodo: true });
+    }
+  } else if (cfg.pullCategoryActive) {
+    // ★ ★ 只处理【分类列表】里的活跃任务 ★
+    const mainName = mainListName || "";
+    let pulled = 0;
+    for (const t of todoTasks) {
+      if (usedTodo.has(t.id)) continue;
+      // ★ 必须是【非默认列表】★ → ★ 默认列表的历史任务不碰 ★
+      if (!t._list || t._list === mainName) continue;
+      // ★ 必须是【活跃】的 ★ → ★ 已完成的历史不拉 ★
+      if (t.status === "completed") continue;
+      // ★ ★★★ 【★ 2026-11-09 修：★ Notion 已有【同名+同类】页面时不拉 ★】★★★ ★
+      // ★ ★★ 原因：★ Notion 页面被归档后，★ 它的 To Do 任务就成了「孤儿」★★
+      // ★ ★★       ★ 但 Notion 那边【其实还有一条活跃页面】管着同一个任务 ★★
+      // ★ ★★       ★ 不检查就会重复拉 → ★ Notion 里堆出一堆同名页面 ★★★
+      const cat = C.categoryOfList(cfg.todoListCategoryMap || {}, t._list);
+      if (notionHasTitle && notionHasTitle(C.norm(t.title), cat)) continue;
+      pairs.push({ notion: null, todo: t, isNewFromTodo: true });
+      pulled++;
+    }
+    if (pulled > 0) {
+      log("  → 分类列表活跃任务拉回：" + pulled + " 条");
+    }
+    const skipped = todoTasks.filter((t) => !usedTodo.has(t.id)).length - pulled;
+    if (skipped > 0) {
+      log("  → 跳过（★ To Do 里有、Notion 没有 ★）：" + skipped + " 条");
+      log("    ★ 默认列表的历史任务不拉 ★  想全拉？★ 改 sync-config.json 的 pullUnknownToDo");
     }
   } else {
     const skipped = todoTasks.filter((t) => !usedTodo.has(t.id)).length;
@@ -404,6 +582,15 @@ function todoToNotionProps(t) {
   props["ToDo ID"] = {
     rich_text: [{ text: { content: t.id } }],
   };
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ 写入「类别」relation ★】★★★ ★
+  // ★ ★ To Do 任务在哪个列表 → ★ 就属于哪个类别 ★★
+  // ★ ★ ★ 这样从分类列表拉回 Notion 的任务，★ 类别自动对上 ★★
+  const catName = C.categoryOfList(cfg.todoListCategoryMap || {}, t._list);
+  const catId = catName ? catCache.nameToId[catName] : "";
+  if (catId) {
+    props["类别"] = { relation: [{ id: catId }] };
+  }
   return props;
 }
 
@@ -668,23 +855,23 @@ async function runSync(pairs, todoCtx, baseline) {
         : "(无标题)";
 
     try {
-      // ═══ 情况 A：Notion 有、To Do 没有 → 新建 ═══
+      // ═══ 情况 A：Notion 有、To Do 没有 → 【交给归位轮处理】═══
+      // ★ ★★★ 【★ 2026-11-09 改：★ 主同步【不再新建】★★】★★★ ★
+      // ★ ★ 原因：★ 「新建」和「归位」两件事都在动同一批任务，★ 会互相打架 ★
+      // ★ ★       ★ 主同步建一条 → ★ 归位轮又搬一次 → ★ 下一轮再建 → ★ 死循环 ★
+      // ★ ★ ★ 归位轮（★ relocateAll ★）已经会：★★
+      // ★ ★   ★ 目标列表没有 → ★ 从当前列表【搬】过去（★ 等价于新建 ★）★★
+      // ★ ★   ★ 目标列表有 → ★ 把 Notion 的 ID 指过去 ★★
+      // ★ ★ ★ 所以主同步只做【已有任务的字段同步】，★ 不碰创建 ★★★
       if (pair.isNew) {
-        if (!ONLY_PULL) {
-          const payload = notionToTodoTask(pair.notion);
-          if (DRY) {
-            stat.created.push({ title, action: "新建（干跑）" });
-          } else {
-            const created = await client.createTask(list.id, payload);
-            // ★ 回写 ToDo ID 到 Notion（★ 下次就能精确配对 ★）★★
-            await nc.updatePage(pair.notion.pageId, {
-              "ToDo ID": { rich_text: [{ text: { content: created.id } }] },
-            });
-            // ★ ★★ 2026-11-09 修：★ 记下新建的任务 ★★
-            // ★ ★★ 否则子任务同步那轮拿不到它 → ★ 新任务的子任务不会同步 ★★
-            pair.todo = created;
-            stat.created.push({ title, action: "新建到 To Do" });
-          }
+        if (DRY) {
+          stat.created.push({
+            title,
+            action:
+              "待归位到「" +
+              (pair.notion.targetListName || list.displayName) +
+              "」（干跑）",
+          });
         }
         continue;
       }
@@ -694,7 +881,7 @@ async function runSync(pairs, todoCtx, baseline) {
         if (!ONLY_PUSH && !DRY) {
           const props = todoToNotionProps(pair.todo);
           const created = await nc.createPage(
-            nc.bareDataSourceId(cfg.notionDataSource.replace("collection://", "")),
+            nc.bareDataSourceId(cfg.notionDbId),
             props
           );
           stat.created.push({ title, action: "从 To Do 拉回 Notion" });
@@ -712,7 +899,11 @@ async function runSync(pairs, todoCtx, baseline) {
         if (DRY) {
           stat.pushed.push({ title, fields: Object.keys(m.pushPatch).join("、") });
         } else {
-          await client.updateTask(list.id, pair.todo.id, m.pushPatch);
+          // ★ ★★ 【★ 2026-11-09 改：★ 用任务【实际所在列表】★★】★★★ ★
+          // ★ ★ 以前写死 list.id（★ 默认列表 ★）→ ★ 多列表后更新会找不到任务 ★★
+          const curList =
+            todoCtx.targets.find((l) => l.displayName === pair.todo._list) || list;
+          await client.updateTask(curList.id, pair.todo.id, m.pushPatch);
           stat.pushed.push({
             title,
             fields: Object.keys(m.pushPatch).join("、"),
@@ -732,6 +923,7 @@ async function runSync(pairs, todoCtx, baseline) {
           });
         }
       }
+
 
       // ★ 记冲突 ★
       if (m.actions.conflicts.length > 0) {
@@ -804,6 +996,147 @@ async function runSync(pairs, todoCtx, baseline) {
       stat.errors.push({ title, msg: String(e.message).slice(0, 160) });
     }
   }
+}
+
+// ════════════════════════════════════════════
+// ★ ★★ 列表归位（★ 独立一轮 ★）★★
+// ════════════════════════════════════════════
+/**
+ * ★★★ 把 To Do 任务搬到【它该在的列表】 ★★★
+ *
+ * ★ ★★ 为什么独立成一轮（★ 不挂在主同步里 ★）：★★
+ * ★   主同步是【按 ID / 标题配对】的，★ 而归位需要【按类别找目标】★★
+ * ★   ★ 两者混在一起时，★ 同名多份会导致配对错乱 → ★ 反复搬家 ★
+ * ★   ★ 独立一轮：★ 直接遍历 Notion 的活跃页面 ★
+ * ★     → ★ 按【类别】找到目标列表 ★
+ * ★     → ★ 按【标题】找到该列表里对应的那条 ★
+ * ★     → ★ 不在目标列表就搬过去 ★★
+ *
+ * @param notionRows Notion 全部任务
+ * @param todoCtx     To Do 上下文
+ */
+async function relocateAll(notionRows, todoCtx) {
+  const { client, targets } = todoCtx;
+  const map = cfg.todoListCategoryMap || {};
+
+  // ★ 按列表缓存任务（★ 避免反复读 API ★）★★
+  const tasksByList = {};
+  for (const L of targets) {
+    try {
+      tasksByList[L.displayName] = await client.tasks(L.id);
+    } catch (e) {
+      tasksByList[L.displayName] = [];
+    }
+  }
+
+  let moved = 0;
+  let checked = 0;
+  for (const page of notionRows) {
+    const pr = page.properties || {};
+    const status = C.readNotionProp(pr, C.FIELD_MAP.status.notion) || "";
+    if (status === "完成") continue;
+    const title = C.readNotionProp(pr, C.FIELD_MAP.title.notion) || "";
+    if (!title) continue;
+    const relIds = C.readNotionProp(pr, "类别") || [];
+    const cat = relIds.length ? (catCache.idToName[relIds[0]] || "") : "";
+    if (!cat) continue;
+    const wantName = C.listOfCategory(map, cat);
+    if (!wantName) continue;
+    const wantList = targets.find((l) => l.displayName === wantName);
+    if (!wantList) continue;
+    checked++;
+
+    // ★ ★ 目标列表里有没有同名任务？★★
+    const inTarget = (tasksByList[wantName] || []).filter(
+      (t) => C.norm(t.title) === C.norm(title) && t.status !== "completed"
+    );
+    if (inTarget.length) {
+      // ★ ★ 有了 → ★ 确认 Notion 的 ID 指向它 ★★
+      const todoId = C.readNotionProp(pr, "ToDo ID") || "";
+      const target = inTarget.find((t) => t.id === todoId) || inTarget[0];
+      if (target.id !== todoId) {
+        if (DRY) {
+          stat.moved.push({
+            title,
+            action: "ID 改指向「" + wantName + "」里的那条（干跑）",
+          });
+        } else {
+          await nc.updatePage(page.id, {
+            "ToDo ID": { rich_text: [{ text: { content: target.id } }] },
+          });
+          stat.moved.push({
+            title,
+            action: "ID 改指向「" + wantName + "」里的那条",
+          });
+          moved++;
+        }
+      }
+      continue;
+    }
+
+    // ★ ★ 目标列表里没有 → ★ 从【当前列表】搬过去 ★★
+    const allTasks = Object.keys(tasksByList).flatMap((k) => tasksByList[k]);
+    const same = allTasks.filter(
+      (t) => C.norm(t.title) === C.norm(title) && t.status !== "completed"
+    );
+    if (!same.length) {
+      // ★ ★★★ 【★ 2026-11-09 新增：★ 两边都没有 → ★ 直接在目标列表新建 ★】★★★ ★
+      // ★ ★ 原因：★ 主同步已不再新建，★ 新建职责全在归位轮 ★★
+      const payload = notionToTodoTask(readNotionTask(page));
+      if (DRY) {
+        stat.created.push({
+          title,
+          action: "新建到「" + wantName + "」（干跑）",
+        });
+      } else {
+        const created = await client.createTask(wantList.id, payload);
+        await nc.updatePage(page.id, {
+          "ToDo ID": { rich_text: [{ text: { content: created.id } }] },
+        });
+        created._list = wantName;
+        tasksByList[wantName].push(created);
+        stat.created.push({
+          title,
+          action: "新建到「" + wantName + "」（类别：" + cat + "）",
+        });
+        moved++;
+      }
+      continue;
+    }
+    const src = same[0];
+    const fromList = targets.find((l) => l.displayName === src._list);
+    if (!fromList) continue;
+
+    if (DRY) {
+      stat.moved.push({
+        title,
+        action: "「" + src._list + "」→ 「" + wantName + "」（干跑）",
+      });
+    } else {
+      const mv = await client.moveTask(fromList.id, src.id, wantList.id);
+      if (mv.ok && mv.newTask) {
+        await nc.updatePage(page.id, {
+          "ToDo ID": { rich_text: [{ text: { content: mv.newTask.id } }] },
+        });
+        // ★ 目标列表的缓存也要更新 ★
+        mv.newTask._list = wantName;
+        tasksByList[wantName].push(mv.newTask);
+        stat.moved.push({
+          title,
+          action:
+            "「" + src._list + "」→ 「" + wantName + "」" +
+            "（类别：" + cat + "）（清单项 " + mv.movedItems + " 项）",
+        });
+        moved++;
+      } else {
+        stat.errors.push({
+          title,
+          msg: "迁移失败：" + String(mv.error || "未知原因"),
+        });
+      }
+    }
+  }
+  log("  → 归位检查 " + checked + " 条，★ 调整 " + moved + " 条 ★");
 }
 
 // ════════════════════════════════════════════
@@ -1038,6 +1371,7 @@ ${
   <div class="card"><div class="n ${stat.matched ? "ok" : ""}">${stat.matched}</div><div class="l">成功配对</div></div>
   <div class="card"><div class="n ${stat.created.length ? "info" : ""}">${stat.created.length}</div><div class="l">新建</div></div>
   <div class="card"><div class="n ${stat.pushed.length ? "ok" : ""}">${stat.pushed.length}</div><div class="l">推到 To Do</div></div>
+  <div class="card"><div class="n ${stat.moved.length ? "ok" : ""}">${stat.moved.length}</div><div class="l">列表迁移</div></div>
   <div class="card"><div class="n ${stat.pulled.length ? "ok" : ""}">${stat.pulled.length}</div><div class="l">拉回 Notion</div></div>
   <div class="card"><div class="n ${stat.conflicts.length ? "warn" : ""}">${stat.conflicts.length}</div><div class="l">冲突</div></div>
   <div class="card"><div class="n ${stat.errors.length ? "err" : ""}">${stat.errors.length}</div><div class="l">错误</div></div>
@@ -1099,10 +1433,16 @@ ${
 }
 
 <section>
+  <h2>↔ 列表迁移 <span class="badge b-ok">${stat.moved.length}</span></h2>
+  ${items(stat.moved, (x) => `<li>${esc(x.title)} <span class="field">— ${esc(x.action)}</span></li>`)}
+</section>
+
+<section>
   <h2>ℹ 本次配置</h2>
   <table>
     <tr><th>Notion 库</th><td><code>${esc(cfg.notionDbId)}</code>（✅ 任务管理 / 待办清单）</td></tr>
     <tr><th>To Do 列表</th><td><code>${esc(cfg.todoListName || "Tasks（默认）")}</code></td></tr>
+    <tr><th>列表映射</th><td><code>${esc(Object.entries(cfg.todoListCategoryMap || {}).map(([a, b]) => a + " → " + b).join("　/　") || "（未配置）")}</code></td></tr>
     <tr><th>冲突策略</th><td><code>${esc(cfg.conflictStrategy)}</code>（newer = 谁改得晚听谁的）</td></tr>
     <tr><th>基线文件</th><td><code>${esc(cfg.baselineFile)}</code></td></tr>
   </table>
@@ -1137,11 +1477,19 @@ async function main() {
   // ═══ 读基线（★ 优先从 Notion 读，★ 保证本地/云端一致 ★）═══
   const baseline = await loadBaselineSmart();
 
+  // ★ ★★ 读类别库（★ 必须在 readNotion 之前，★ 因为 readNotionTask 要用 ★）★★
+  catCache = await loadCategories();
+
   const notionData = await readNotion();
   const todoCtx = await readTodo();
 
   log("【3/5】配对…");
-  const pairs = buildPairs(notionData.kept, todoCtx.tasks);
+  const pairs = buildPairs(
+    notionData.kept,
+    todoCtx.tasks,
+    todoCtx.list.displayName,
+    notionData.all
+  );
   log(
     "  → 配对成功 " + stat.matched + " 组，新建 " +
     (pairs.filter((p) => p.isNew).length + pairs.filter((p) => p.isNewFromTodo).length) +
@@ -1149,6 +1497,15 @@ async function main() {
   );
 
   await runSync(pairs, todoCtx, baseline);
+
+  // ★ ★★ 列表归位（★ 独立一轮，★ 类别 ↔ 列表 联动 ★）★★
+  // ★ ★ 放在主同步【之后】★★
+  // ★ ★ 原因：★ 归位会改 To Do 的任务 ID，★ 主同步的配对基于旧 ID ★★
+  // ★ ★ ★ 先做完字段同步，★ 再统一归位，★ 避免来回打架 ★★★
+  if (!ONLY_PULL && !ONLY_PUSH && cfg.migrateToCorrectList) {
+    log("【3.4/5】列表归位…");
+    await relocateAll(notionData.all, todoCtx);
+  }
 
   // ★ ★★ 子任务同步（★ 独立一轮，★ 扫全部任务 ★）★★
   if (!ONLY_PULL && !ONLY_PUSH) {
@@ -1173,6 +1530,7 @@ async function main() {
   console.log("   新建 " + stat.created.length +
     " ｜ 推送 " + stat.pushed.length +
     " ｜ 拉回 " + stat.pulled.length +
+    " ｜ 迁移 " + stat.moved.length +
     " ｜ 冲突 " + stat.conflicts.length +
     " ｜ 错误 " + stat.errors.length);
   console.log("  ────────────────────────────────────────");
