@@ -114,6 +114,7 @@ const stat = {
   moved: [],       // ★ ★★ 列表迁移（★ 类别 ↔ 列表 ★）★★
   conflicts: [],   // ★ 冲突 ★
   deleted: [],      // ★ ★★ 【★ 2026-11-09 新增：★ 「用户在 To Do 删除了」的页面 ★】★★
+  idRetargeted: [], // ★ ★★ 【★ 2026-11-09 新增：★ ID 失效后改跟同名的那条 ★】★★
   errors: [],      // ★ 出错的 ★
   subtasks: [],    // ★ 子任务同步的 ★
   matched: 0,      // ★ 配对成功的 ★
@@ -410,11 +411,44 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
   // ★ ★★ 已完成的历史记录让位给今天的（★ 历史档案不占 To Do 的任务 ★）★★
   for (const page of notionRows) {
     const n = readNotionTask(page);
-    if (!n.todoId || !byTodoId.has(n.todoId)) continue;
+    if (!n.todoId) continue;
     if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
-    const t = byTodoId.get(n.todoId);
+    let t = byTodoId.get(n.todoId);
+    if (!t) {
+      // ★ ★★★★ 【★ 2026-11-09 晚 新增：★ ID 找不到 → ★ 退回【同名·最近修改的】★★★★ ★
+      // ★ ★★ 原因：★ To Do 侧可能有【同名多条】（★ 重复任务的系列+实例 ★）★★
+      // ★ ★★ ★ 而 Graph 的重复任务【实例 ID 每次读都变】★★
+      // ★ ★★ ★ → ★ Notion 存的旧 ID 会【突然找不到】★★
+      // ★ ★★ ★ → ★ 如果直接放弃配对，★ 用户在 To Do 侧的操作【就传不过去】★★★ ★
+      // ★ ★★ ★ ⇒ ★ 退回按【同标题】配，★ 取【最近修改】的那条 ★★
+      const sameLive = (byTitle.get(C.norm(n.title)) || []).filter(
+        (x) => x.status !== "completed" && !usedTodo.has(x.id)
+      );
+      if (sameLive.length) {
+        sameLive.sort((a, b) =>
+          String(b.lastModifiedDateTime || "").localeCompare(
+            String(a.lastModifiedDateTime || "")
+          )
+        );
+        t = sameLive[0];
+        // ★ 记一笔：★ 这个 ID 变了，★ 归位轮会把它改回去 ★
+        stat.idRetargeted.push({
+          title: n.title,
+          action: "ID 失效 → 改跟「同名·最近修改」的那条",
+        });
+      } else {
+        continue;
+      }
+    }
     if (usedTodo.has(t.id)) continue;   // ★ 已被别的 Notion 页面占了 ★
-    if (n.status === "完成") continue; // ★ 已完成的历史记录 → ★ 让位 ★
+    // ★ ★★★★ 【★ 2026-11-09 晚 修：★ 【不要】跳过「完成」的页面 ★★★★ ★
+    // ★ ★★ 根因：★ 这行 `if (n.status === "完成") continue;` ★★
+    // ★ ★★ ★ → ★ 用户在 Notion 勾选完成 ★ → ★ 页面状态变「完成」★★
+    // ★ ★★ ★ → ★ ★★ 被这行跳过配对 ★★ → ★ 永远不会同步到 To Do ★★★★
+    // ★ ★★ ★ → ★ 表现为「Notion 侧勾选完成，★ To Do 侧没反应」★★★★ ★
+    // ★ ★★ ★★ 正确逻辑：★ 已完成的页面【要参与配对】★★
+    // ★ ★★ ★★ ★ 这样才能把「完成」这个状态变更【传过去】★★
+    // ★ ★★ ★★ ★ 名额问题由下一行的 usedTodo 判断管（★ 谁先占上算谁的 ★）★★
     pairs.push({ notion: n, todo: t, page, matchedBy: "id" });
     usedTodo.add(t.id);
   }
@@ -785,21 +819,36 @@ function mergePair(pair, baseline) {
   const key = t ? t.id : n.pageId;
   const base = C.getBaseline(baseline, key);
 
-  // ★★★★ 【★ 2026-11-09 修：★ 已完成的任务【不推送任何字段】★★★★ ★
+  // ★★★★ 【★ 2026-11-09 晚 修：★ 已完成的任务【只同步 status】，★ 其他字段不写 ★★★★ ★
   // ★ ★★ 原因（★ 实测踩出来的 ★）：★★
   // ★   ★ 已完成的任务在 To Do 侧【仍保留 reminderDateTime 字段】★★
   // ★   ★ ★ 但 Graph 不再更新它的 lastModifiedDateTime ★
   // ★   ★ ★ → ★ 合并逻辑每轮都判「改了」→ ★ 反复推送 ★★
   // ★   ★ ★ ★ 而且推的是【已过期的时间点】，★ 毫无意义 ★★
   // ★ ★★ ⇒ ★ 完成态的任务【只读不写】★★
+  //
+  // ★ ★★★★ 【★ 关键修正 ★】★★★★ ★
+  // ★ ★★ 原来：★ 【整个 return】★ → ★ 连 status 也不传 ★★★★
+  // ★ ★★ ★ → ★ 用户在 To Do 勾选完成 ★ → ★ Notion 侧【永远不变】★★★ ★
+  // ★ ★★ ★ → ★ 表现为「从 To Do 侧勾选，★ Notion 侧没反应」★★★★ ★
+  // ★ ★★ ★★ 现在：★ 只挡【除 status 外的字段】★★
+  // ★ ★★ ★★ ★ status 必须传过去 ★ ★ ★（★ 它就是「完成」这个信息本身 ★）★★
   const todoDone = !!(t && t.status === "completed");
   if (todoDone) {
+    // ★ ★★ 只把【完成状态】传过去 ★★
+    const doneStatus = C.FIELD_MAP.status.mapBack.completed;
+    const nStat = n ? n.status : null;
+    const pullPropsDone = {};
+    // ★ ★ Notion 侧还没标完成 → ★ 拉回去（★ 这就是「勾选完成」的传递通道 ★）★★
+    if (nStat !== doneStatus) {
+      pullPropsDone[C.FIELD_MAP.status.notion] = { status: { name: doneStatus } };
+    }
     return {
       actions: { push: null, pull: null, conflicts: [] },
       pushPatch: {},
-      pullProps: {},
+      pullProps: pullPropsDone,
       key,
-      final: {},
+      final: { status: doneStatus },
     };
   }
 
@@ -1461,31 +1510,22 @@ async function relocateAll(notionRows, todoCtx, baseline) {
           continue;
         }
       }
-      const hasId = !!pageTodoId;
-      if (!hasId) {
-        // ★ ★★ 跳过：★ 不新建，★ 也不改 ID ★★
+      // ★ ★★★★ 【★ 2026-11-09 晚 修：★ 归位轮【不再新建任务】★★★★ ★
+      // ★ ★★ 原因：★ 实测发现【主同步的 isNew 分支】和【归位轮】都会建 ★
+      // ★ ★★ ★ → ★ 同一个 Notion 页面 ★ 建出【两条】To Do 任务 ★★（★ 实测 ★）★★
+      // ★ ★★ ★ → ★ 用户看到【重复任务】★ ★（★ 这正是要根治的 ★）★★
+      // ★ ★★
+      // ★ ★★ 职责归一：★★
+      // ★ ★★   ★ 【主同步 isNew】★ → ★ 唯一负责【新建】★★
+      // ★ ★★   ★ 【归位轮】★ → ★ 只负责【把已有任务搬到正确列表】★★
+      // ★ ★★ ★ ⇒ ★ 不可能重复建 ★★
+      if (!pageTodoId) {
+        // ★ ★★ 无 ToDo ID ★★ → ★ 说明主同步还没建 ★ ★（★ 或它自己会处理 ★）★★
+        // ★ ★★ ★ 这一轮【不建】★ ★ → ★ 避免和主同步重复 ★★★★
         continue;
       }
-      // ★ ★★ 原有逻辑：★ 在目标列表新建 ★★
-      const payload = notionToTodoTask(readNotionTask(page));
-      if (DRY) {
-        stat.created.push({
-          title,
-          action: "新建到「" + wantName + "」（干跑）",
-        });
-      } else {
-        const created = await client.createTask(wantList.id, payload);
-        await nc.updatePage(page.id, {
-          "ToDo ID": { rich_text: [{ text: { content: created.id } }] },
-        });
-        created._list = wantName;
-        tasksByList[wantName].push(created);
-        stat.created.push({
-          title,
-          action: "新建到「" + wantName + "」（类别：" + cat + "）",
-        });
-        moved++;
-      }
+      // ★ ★★ 有 ToDo ID ★ 但 To Do 里找不到 ★ ★ → ★ 前面已判为删除或 ID 漂移 ★★★★
+      // ★ ★★ ★ 这一轮【不建】★ ★ → ★ 交给主同步 / 归位轮的下一轮 ★★★★
       continue;
     }
     const src = same[0];
