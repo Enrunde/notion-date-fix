@@ -293,11 +293,11 @@ function readNotionTask(page) {
     lastEdited: page.last_edited_time || "",
   };
   // ★ ★★ 提醒 ★★ ★
-  // ★ ★★★★ 【★ 2026-11-09 定稿 ★】★★★ ★
-  // ★ ★★ Notion 原生：★「日期」= 任务日期(+任务时间)，★「提醒时间」= 独立的提醒 ★★
-  // ★ ★★ ★ 那个时刻【同时套在两处】→ ★ 读取时【两处都看】★★
-  out.reminderRaw = C.readNotionProp(p, C.FIELD_MAP.reminder.notion) || "";
-  // ★ ★★ ① 「提醒时间」属性优先 ★★ ② 退回「日期」里的时刻 ★★
+  // ★ ★★★★ 【★ 2026-11-10 修：★ 提醒时刻【只从「日期」读】★★★★ ★
+  // ★ ★★★★ ★ 完全原生（★ 用户定案 ★）：★ 一个「日期」属性装【到期日+时刻】★★
+  // ★ ★★ ★ 那个时刻就是提醒时刻 ★★（★ 闹钟铃铛也挂在这个属性上 ★）★★
+  // ★ ★★ ⇒ ★ 不再依赖任何额外的属性 ★★★★
+  out.reminderRaw = out.due || "";
   out.reminder = C.computeReminder(out.due, out.reminderRaw);
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 类别 ★】★★★ ★
@@ -891,12 +891,13 @@ function todoToNotionProps(t) {
     if (val) props[m.due.notion] = { date: { start: val } };
   }
 
-  // ★ ★★★ 「提醒时间」= 提醒时刻 ★★★ ★
-  // ★ ★★ 同一时刻也写进这里（★ 独立属性，★ 可提前一天 ★）★★
-  if (bjReminder) {
-    const val = C.notionMomentValue(bjReminder);
-    if (val) props[m.reminder.notion] = { date: { start: val } };
-  }
+  // ★ ★★★★ 【★ 2026-11-10 修：★ 不再单独写「提醒时间」属性 ★】★★★★ ★
+  // ★ ★★★★ ★ 完全原生（★ 用户 2026-11-10 定案 ★）：★★★★ ★
+  // ★ ★★★★ ★   Notion 的【「日期」属性本来就带时刻选择器】★★★★ ★
+  // ★ ★★★★ ★   ★ → ★ 到期日 + 几点提醒 = ★ 一个属性 ★★★★ ★
+  // ★ ★★★★ ★   ★ → ★ 不需要额外的列 ★★（★ 闹钟铃铛也挂在这个属性上 ★）★★
+  // ★ ★★★★ ★ 提醒时刻已经写进上面的「日期」了（★ notionDateWithMoment ★）★★
+  // ★ ★★★★ ★ ⇒ ★ 这里【什么都不用写】★★★★ ★
 
   props["ToDo ID"] = {
     rich_text: [{ text: { content: t.id } }],
@@ -1068,6 +1069,26 @@ function mergePair(pair, baseline) {
     merged.push({ f, m });
   }
 
+  // ★ ★★ 【★ 2026-11-10 新增：★ 「提醒时刻变了」的标记 ★】★★ ★
+  // ★ ★★ 用途：★ 提醒时刻【也写在「日期」里】★ → ★ 提醒变了要重算「日期」★★
+  // ★ ★★ ★ 这是「To Do 改提醒 → Notion 收不到」的根治点 ★★★★
+  // ★ ★★ ★ 必须在【执行循环之前】算好 ★★ → ★ 否则 due 分支读不到 ★★★★
+  let reminderChanged = false;
+  for (const { f, m } of merged) {
+    if (f.name !== "reminder") continue;
+    // ★ ★★ Notion 侧当前时刻（★ 从「日期」读 ★）★★
+    const nRemNow = f.nVal ? String(f.nVal) : "";
+    const tRemNow = f.tVal ? String(f.tVal) : "";
+    // ★ ★★ 合并结果和 Notion 当前值不同 → ★ 说明提醒要变 ★★
+    if (!C.sameMoment(nRemNow, m.value, false, false)) {
+      reminderChanged = true;
+    }
+    // ★ ★★ 另一头变了（★ To Do 侧改了 ★）★ 也要重算 ★★
+    if (!C.sameMoment(nRemNow, tRemNow, false, false)) {
+      reminderChanged = true;
+    }
+  }
+
   // ★ 阶段二：★ 统一执行写入 ★
   for (const { f, m } of merged) {
     // ★ 需要改 To Do ★
@@ -1138,15 +1159,34 @@ function mergePair(pair, baseline) {
         // ★   ★ ★ 一旦 m.value 为空就往回推 null ★ → ★ To Do 的提醒被抹掉 ★★
         // ★   ★ ★ ★ 后果：★ 用户在 To Do 明明设了提醒，★ 同步一次就没了 ★★
         // ★ ★★ ⇒ ★ 推送时【只写 To Do 实际有的提醒】，★ 不用合并结果反推 ★★
+        // ★ ★★★★ 【★ 2026-11-10 修：★ 有提醒时用【合并结果】★】★★★★ ★
+        // ★ ★★★★ ★ 原来：★ To Do 侧有提醒 → ★ 就按【To Do 原值】推 ★★★★ ★
+        // ★ ★★★★ ★ → ★ Notion 改了时刻 ★ → ★ 合并结果是新时刻 ★★★★
+        // ★ ★★★★ ★ → ★ 但推过去的却是【To Do 的旧值】★ → ★ Notion 的修改传不过去 ★★★★
+        // ★ ★★★★ ★ → ★ 「在 Notion 侧设提醒」这个核心诉求就废了 ★★★★ ★
+        // ★ ★★
+        // ★ ★★ 正确做法：★ 用合并结果 m.value（★ 双方一致后的值 ★）★★
+        // ★ ★★ ★ 但【只在 To Do 确实没有提醒】时才用它（★ 避免凭空加提醒 ★）★★
         if (t && t.reminderDateTime) {
-          // ★ ★★ To Do 侧有提醒 → ★ 按 To Do 的原值推 ★★
-          const bj = C.graphReminderToBjMoment(t.reminderDateTime.dateTime);
-          if (bj) {
+          // ★ ★★ To Do 侧有提醒 → ★ 用【合并后的时刻】推 ★★
+          // ★ ★★ （★ 合并结果与两边当前值都不同 → ★ 说明有一边改了 ★）★★
+          const bj = String(m.value || "");
+          if (bj && /T\d{2}:\d{2}/.test(bj)) {
             pushPatch.reminderDateTime = {
               dateTime: bj.slice(0, 16) + ":00",
               timeZone: "China Standard Time",
             };
             pushPatch.isReminderOn = true;
+          } else {
+            // ★ ★★ 合并结果没有时刻（★ 异常 ★）→ ★ 退回 To Do 原值 ★★
+            const bjOld = C.graphReminderToBjMoment(t.reminderDateTime.dateTime);
+            if (bjOld) {
+              pushPatch.reminderDateTime = {
+                dateTime: bjOld.slice(0, 16) + ":00",
+                timeZone: "China Standard Time",
+              };
+              pushPatch.isReminderOn = true;
+            }
           }
         } else if (m.action === "push" && m.value) {
           // ★ ★★ To Do 侧没有提醒，★ 但 Notion 侧有 → ★ 以 Notion 为准推过去 ★★
@@ -1178,7 +1218,13 @@ function mergePair(pair, baseline) {
         action: "已完成任务：★ 不写回「" + f.name + "」（★ 防 Graph 抖动 ★）",
       });
     }
-    if (m.action === "pull" && needPull && !skipPull) {
+    // ★ ★★★★ 【★ 2026-11-10 修：★ 触发条件要包含【提醒变了】★★★★ ★
+    // ★ ★★★★ ★ 「日期」这一个属性同时装【到期日】+【提醒时刻】★★★★ ★
+    // ★ ★★★★ ★ → ★ 提醒变了 → ★ 也得重算并写「日期」★★★★ ★
+    const pullNow =
+      (m.action === "pull" && needPull) ||
+      (f.name === "due" && reminderChanged);
+    if (pullNow && !skipPull) {
       if (f.name === "title")
         pullProps[C.FIELD_MAP.title.notion] = {
           title: [{ text: { content: m.value || "" } }],
@@ -1207,28 +1253,24 @@ function mergePair(pair, baseline) {
           if (val && !same) pullProps[C.FIELD_MAP.due.notion] = { date: { start: val } };
         }
       else if (f.name === "reminder")
-        // ★ ★ 拉回 Notion：★ 写进【「提醒时间」属性】★★
-        // ★ ★ ★★ 这才是 To Do 那个时刻的正确去处 ★★
-        // ★ ★ ★★ Notion 原生：★ 提醒时间可以早于任务时间 / 提前一天 ★★
+        // ★ ★★★★ 【★ 2026-11-10 修：★ 提醒时刻【不再单独写一列】★★★★ ★
+        // ★ ★★★★ ★ 改为【统一写进「日期」属性的时刻部分】★★★★ ★
+        // ★ ★★
+        // ★ ★★ 根因（★ 昨天一整天没解决的那个 ★）：★★
+        // ★ ★★   以前：★ 提醒时刻写进【「提醒时间」属性】★★
+        // ★ ★★   ★ → ★ 那个属性【已从库里删掉】★★
+        // ★ ★★   ★ → ★ 写不进去（★ 白名单会跳过 ★）★★
+        // ★ ★★   ★ → ★ 【To Do 改了提醒，★ Notion 侧永远收不到】★★★★ ★
+        // ★ ★★
+        // ★ ★★ 完全原生的做法（★ 用户 2026-11-10 定案 ★）：★★
+        // ★ ★★   Notion 的【「日期」属性本来就带时刻选择器】★★
+        // ★ ★★   ★ → ★ 到期日 + 几点提醒 = ★ 一个属性 ★★★★
+        // ★ ★★   ★ → ★ 不需要额外的列 ★★（★ 闹钟铃铛也挂在这个属性上 ★）★★
+        // ★ ★★
+        // ★ ★★ ⇒ ★ 提醒时刻变化时，★ 由【due 分支】统一重算「日期」并写入 ★★★★
+        // ★ ★★ ★ 本分支【不写任何属性】★★（★ 标记已在循环前算好 ★）★★
         {
-          const bj = String(m.value || "");
-          const hasTime = /T\d{2}:\d{2}/.test(bj);
-          // ★ ★★ 【★ 保护：★ 值没变就【不写】★★ ★
-          // ★ ★★ 原因：★ PATCH date 属性会冲掉客户端的原生闹钟标记 ★★
-          const cur = n && n.reminderRaw ? String(n.reminderRaw) : "";
-          const want = hasTime ? C.notionMomentValue(bj) : "";
-          const same = hasTime
-            ? C.sameMoment(cur, want, false, false)
-            : !cur;
-          if (!same) {
-            if (hasTime) {
-              const remProp = notionReminderProp(bj);
-              if (remProp) pullProps[C.FIELD_MAP.reminder.notion] = remProp;
-            } else {
-              // ★ ★★ 提醒被清空 → ★ 也清掉 Notion 上的提醒 ★★
-              pullProps[C.FIELD_MAP.reminder.notion] = { date: null };
-            }
-          }
+          // ★ 什么都不做 ★（★ 提醒统一由「日期」承载 ★）
         }
     }
   }
@@ -1935,9 +1977,20 @@ async function syncAllSubtasks(notionRows, todoCtx, pairs) {
       // ★ To Do 侧：★ 任务最后修改时间 ★（★ 清单项本身没有时间戳 ★）★★
       // ★ ★ 新建的任务没有 lastModifiedDateTime → ★ 传 undefined ★
       // ★ ★（★ undefined 时 decideCheckSource 会认为「没时间」→ ★ 听 Notion 的 ★）★★
+      // ★ ★★★★ 【★ 2026-11-10 修：★ 用任务【实际所在列表】的 listId ★】★★★★ ★
+      // ★ ★★★★ ★ 这是「11-10 的子任务不同步」的根因 ★★★★ ★
+      // ★ ★★ 原来写死 list.id（★ 默认「任务」列表 ★）★★
+      // ★ ★★ ★ 而 iPhone / HUAWEI 这些任务在【❤备忘】列表 → ★ Graph 直接报：★★
+      // ★ ★★ ★   HTTP 400: Parent folder specified does not contain a Task with this id ★★
+      // ★ ★★ ★ → ★ SubtaskSync 里 catch 吞掉 → ★ 【静默失败】→ ★ 清单项永远是 0 ★★★★
+      // ★ ★★ ⇒ ★ 必须用任务自己所在列表的 ID ★★★★
+      const tdListId =
+        td._listId ||
+        (todoCtx.targets.find((l) => l.displayName === td._list) || {}).id ||
+        list.id;
       const r = await SUB.syncSubtasksToTodo(
         client,
-        list.id,
+        tdListId,
         td.id,
         subs,
         {
@@ -1945,6 +1998,19 @@ async function syncAllSubtasks(notionRows, todoCtx, pairs) {
           tTime: td.lastModifiedDateTime || null,
         }
       );
+      // ★ ★★ 【★ 2026-11-10 新增：★ 子任务错误【要出现在报告里】★★ ★
+      // ★ ★★ 不然：★ 同步失败但报告「一片正常」→ ★ 根本没法发现 ★★★★
+      if (r.error) {
+        stat.errors.push({
+          title: title + "（子任务）",
+          msg: r.error,
+        });
+      }
+      if (r.errors && r.errors.length) {
+        for (const em of r.errors.slice(0, 5)) {
+          stat.errors.push({ title: title + "（子任务）", msg: em });
+        }
+      }
       if (r.added || r.updated || r.removed || r.backToNotion) {
         changed++;
         stat.subtasks.push({
@@ -1959,7 +2025,7 @@ async function syncAllSubtasks(notionRows, todoCtx, pairs) {
       // ★ ★★ 只在【To Do 侧更新过】时才回写，★ 避免和上面的推送打架 ★★
       if (r.backToNotion > 0) {
         try {
-          const items = await client.checklistItems(list.id, td.id);
+          const items = await client.checklistItems(tdListId, td.id);
           const stateMap = SUB.buildCheckStateFromTodo(items);
           if (Object.keys(stateMap).length) {
             const blocks = await nc.listBlockChildren(page.id);
