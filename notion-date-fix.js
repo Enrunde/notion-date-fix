@@ -82,6 +82,35 @@ const val = (f, d) => {
 };
 
 const DRY = !has("--执行");
+
+/**
+ * ★★★★★ 【★ 2026-11-09 停用开关 ★】★★★★ ★
+ * ★ ★★ 原因：★★
+ * ★   ① 重复任务【已经由 To Do 自己管】（★ Graph 的 recurrence ★）★★
+ * ★      ★★ → ★ 这个脚本的原始职责（★ 改 Notion 重复任务的日期 ★）★★
+ * ★      ★★ → ★ 已经没有存在必要了 ★★
+ * ★   ② 更重要：★ 它和 To Do 同步【改的是同一个 Notion 库的同一个「日期」字段】★★
+ * ★      ★★ → ★ 两边抢着写 → ★ 互相覆盖 → ★ 数据抖动 ★★
+ * ★ ★★ ★ 而且云端 workflow 里还残留了一条每 5 分钟的 cron ★★
+ * ★ ★★ ★ ★ 但 workflow 文件改不动（★ GitHub 的 tree API 被禁 ★）★★
+ * ★ ★★ ★ ★ ⇒ ★ 在【代码层】直接停用，★ 最可靠 ★★
+ * ★
+ * ★ ★★ 将来若要恢复：★ 把 DISABLED 改成 false 即可 ★★
+ */
+const DISABLED = true;
+if (DISABLED) {
+  console.log("");
+  console.log("============================================================");
+  console.log("  Notion 重复任务日期自动修正 · 【已停用】");
+  console.log("");
+  console.log("  ★ 重复任务已由 To Do 自己管理（Graph recurrence）★★");
+  console.log("  ★ ★ 本脚本与 To Do 同步改同一个 Notion 库，★ 继续跑会互相覆盖 ★★");
+  console.log("  ★ ★ 需要时可在代码里把 DISABLED 改成 false 恢复 ★★");
+  console.log("============================================================");
+  console.log("");
+  process.exit(0);
+}
+
 const LIB_NAME = val("--库", CFG.库 || "工作");
 /**
  * ★★★ 扫描范围 ★★★
