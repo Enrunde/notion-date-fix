@@ -541,10 +541,21 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
         const hasRem = !!t.reminderDateTime;
         if (!hasDue && !hasRem) continue;
       }
+      // ★ ★★★★ 【★ 2026-11-09 修：★ 重复任务【绝不拉回新建】★★★★ ★
+      // ★ ★★ 原因（★ 用户实测 + 根因分析 ★）：★★
+      // ★   ★ Graph 的重复任务【每完成一轮就生成新实例】，★ 而且【实例 ID 每次都变】★★
+      // ★   ★ ★★ 实测：★ 4ACccwUW0AAAA= → cwUW0AAAA= → CccwUW0AAAA= ★★★★
+      // ★   ★ ★★ 于是：★ Notion 侧按 ID 永远配不上 → ★ 判定「To Do 有、Notion 没有」★★
+      // ★   ★ ★★ → ★ 每滚一次就【新建一个 Notion 页面】★★
+      // ★   ★ ★★ → ★ 用户看到的现象：★「点了完成，★ 后面又出来」★★
+      // ★   ★ ★★ → ★ Notion 里堆出一堆同名页面（★ 实测「关注金十」7 个 ★）★★
+      // ★   ★ ★★ ★★ ⇒ ★ 重复任务【不拉回新建】，★ 由归位逻辑按标题复用已有页面 ★★★★
+      if (isRecurring(t)) continue;
+
       // ★ ★★★ 【★ 2026-11-09 修：★ Notion 已有【同名+同类】页面时不拉 ★】★★★ ★
       // ★ ★★ 原因：★ Notion 页面被归档后，★ 它的 To Do 任务就成了「孤儿」★★
       // ★ ★★       ★ 但 Notion 那边【其实还有一条活跃页面】管着同一个任务 ★★
-      // ★ ★★       ★ 不检查就会重复拉 → ★ Notion 里堆出一堆同名页面 ★★★
+      // ★ ★★       ★ 不检查就会重复拉 → ★ Notion 里堆出一堆同名页面 ★★
       const cat = C.categoryOfList(cfg.todoListCategoryMap || {}, t._list);
       if (notionHasTitle && notionHasTitle(C.norm(t.title), cat)) continue;
       pairs.push({ notion: null, todo: t, isNewFromTodo: true });
@@ -1247,8 +1258,24 @@ async function relocateAll(notionRows, todoCtx) {
       (t) => C.norm(t.title) === C.norm(title) && t.status !== "completed"
     );
     if (!same.length) {
-      // ★ ★★★ 【★ 2026-11-09 新增：★ 两边都没有 → ★ 直接在目标列表新建 ★】★★★ ★
-      // ★ ★ 原因：★ 主同步已不再新建，★ 新建职责全在归位轮 ★★
+      // ★ ★★★★ 【★ 2026-11-09 修：★ Notion 侧【无 ToDo ID】的页面不再新建 To Do 任务 ★】★★★★
+      // ★ ★★ 原因（★ 用户反馈「点了完成，后面又出来」+ 根因分析 ★）：★★
+      // ★   ★ 这条路径是【Notion 建页 → To Do 建任务】的对建循环 ★
+      // ★   ★ ★ ★ Notion 侧那些【每天一条】的历史页面 ★
+      // ★   ★ ★ ★ ★（★ 实测 created 都在每天 16:01，★ 是 date-fix 造的 ★）★★
+      // ★   ★ ★ ★ ★ → ★ 同步给它们在 To Do 建任务 ★★
+      // ★   ★ ★ ★ ★ → ★ 每天多一条 To Do 任务 ★★ ★★ ★★ ★★ ★★ ★★
+      // ★   ★ ★ ★ ★ → ★ 任务越堆越多 ★★★★
+      // ★   ★ ★★ ★ ★ 而且 To Do 侧完成后 ★ Notion 侧是【新页面】★
+      // ★   ★ ★★ ★ ★ → ★ 表现为「点了完成，后面又出来」 ★★★★
+      // ★   ★ ★★ ⇒ ★ 无 ID 的 Notion 页面 = 【历史档案】★ → ★ 不新建 ★★
+      // ★   ★ ★★ ⇒ ★ 有 ID 的才需要【新建】（★ 归位到正确列表 ★）★★
+      const hasId = !!C.readNotionProp(pr, "ToDo ID");
+      if (!hasId) {
+        // ★ ★★ 跳过：★ 不新建，★ 也不改 ID ★★
+        continue;
+      }
+      // ★ ★★ 原有逻辑：★ 在目标列表新建 ★★
       const payload = notionToTodoTask(readNotionTask(page));
       if (DRY) {
         stat.created.push({
