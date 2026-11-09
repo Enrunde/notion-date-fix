@@ -454,6 +454,45 @@ function notionMomentValue(bjMomentStr) {
 }
 
 /**
+ * ★★★★ 把【北京日期 + 北京时刻】合成 Notion「日期」属性的值 ★★★★
+ *
+ * ★★★★ 【★ 2026-11-09 实测：★ Notion 的筛选对带时刻【照样命中】★★★★ ★
+ * ★ ★★ 实验记录（★ 在「今日待办」视图里逐个试 ★）：★★
+ * ★   纯日期 "2026-11-09"                    → ★ 命中 ✔
+ * ★   带时刻 "2026-11-09T16:00:00.000+08:00" → ★ 命中 ✔
+ * ★   带时刻 "2026-11-09T08:00:00.000Z"      → ★ 命中 ✔
+ * ★   带时刻 "2026-11-09T16:00:00.000"       → ★ 命中 ✔
+ * ★ ⇒ ★★ 四种格式【全部命中】★★
+ * ★ ⇒ ★★ 之前"带时刻就筛不出来"的判断【是错的】★★
+ * ★ ★★ 真正让今天的任务不显示的，★ 是【日期值本身错了】（★ 少一天 ★）★★
+ * ★ ★★ 既然带时刻也能命中，★ 那就【日期和时刻一起显示】★ ★★ 用户一眼看到几点 ★★
+ *
+ * ★ ★★ 为什么要两个属性都写：★★
+ * ★   「日期」     = 日期 + 时刻 → ★ 用户在表格里一眼看到"11月9日 16:00" ★
+ * ★   「提醒时间」 = 同一时刻   → ★ 独立可编辑，★ 且能反向推回 To Do ★
+ * ★ ★★ 两个属性写【同一个时刻】，★ 保证一致 ★★
+ *
+ * @param bjDayStr    北京日期（★ "YYYY-MM-DD" ★）
+ * @param bjMomentStr 北京时刻（★ "YYYY-MM-DDTHH:mm" ★，★ 没有就写纯日期 ★）
+ * @returns {String}
+ */
+function notionDateWithMoment(bjDayStr, bjMomentStr) {
+  if (!bjDayStr) return null;
+  const day = String(bjDayStr).slice(0, 10);
+
+  // ★ 没有时刻 → ★ 纯日期（★ Notion 显示"11月9日" ★）
+  const m = String(bjMomentStr || "").match(/^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return day;
+
+  // ★ ★★ 时刻的日期要和到期日【同一天】★★
+  // ★ ★★ 不一致说明提醒和到期日不在同一天（★ 例如提前一天提醒 ★）★★
+  // ★ ★★ → ★ 此时【只写日期】，★ 时刻归「提醒时间」属性 ★★
+  if (m[1] !== day) return day;
+
+  return day + "T" + m[2] + ":" + m[3] + ":00.000+08:00";
+}
+
+/**
  * ★★★ Graph 的 dueDateTime → 北京日期 ★★★
  *
  * ★★★★ 【★ 2026-11-09 实测确认的 Graph 语义 ★★★★】★★★★
@@ -875,5 +914,6 @@ module.exports = {
   graphReminderToBjMoment,
   notionDateValue,
   notionMomentValue,
+  notionDateWithMoment,
   describeRecurrence,
 };
