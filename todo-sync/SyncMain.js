@@ -683,6 +683,8 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
     // ★   ③ 【基线里确实有这条】（★ 从没配对过的页面不该被判删除 ★）★★
     // ★ ★★ ★⇒ ★ 任一条件不满足 → ★ 一律当作【正常任务】★ → ★ 绝不误伤 ★★★★
     if (n.todoId && !todoIdsAll.has(n.todoId)) {
+      // ★ ★★ 【★ 2026-11-10 诊断保留 ★】★★ ★
+      // ★ 作用：★ 删除判据卡住时，★ 一眼看出卡在哪一步 ★★★★
       log("  → ◇ 候选（★ Notion 有 ID ★ To Do 找不到 ★）：" + n.title);
       // ★ ② 同标题还有活跃任务吗？★ 有 → ★ 不是删除 ★★
       const sameTitleLive = (byTitle.get(C.norm(n.title)) || []).filter(
