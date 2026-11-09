@@ -117,10 +117,64 @@ const stat = {
   idRetargeted: [], // ★ ★★ 【★ 2026-11-09 新增：★ ID 失效后改跟同名的那条 ★】★★
   errors: [],      // ★ 出错的 ★
   subtasks: [],    // ★ 子任务同步的 ★
+  skipped: [],     // ★ ★★ 【★ 2026-11-09 晚 新增：★ 跳过的（★ 如「属性已删」★）★★
   matched: 0,      // ★ 配对成功的 ★
   totalNotion: 0,
   totalTodo: 0,
 };
+
+// ════════════════════════════════════════════
+// ★ ★★★ 【★ 2026-11-09 晚 新增：★ Notion 库属性白名单 ★】★★★ ★
+// ★ ★★ 目的：★ 属性被用户删了 / 改名了 → ★ 代码不该再往里写 ★★
+// ★ ★★ 否则：★ Notion 返 400 → ★ 整轮 exit 1 → ★ 【自续链断掉】★★★ ★
+// ★ ★★ ★ 这是 2026-11-09 20:55 链条断裂的【真正原因】★★★ ★
+// ★
+// ★ ★★ 教训（★ 同源 ★）：★「保护要按字段精确，★ 不能整块 return」★★★ ★
+// ★ ★★ 属性清单 = ★ 每轮读一次库 schema ★（★ 成本 1 次请求 ★）★★
+let notionPropNames = null;   // ★ null = 还没读 ★
+
+/** ★ 读 Notion 库的属性清单（★ 每轮一次 ★） */
+async function loadNotionPropNames() {
+  const dbId = nc.bareDataSourceId(cfg.notionDbId);
+  try {
+    const r = await nc.callApi(
+      "GET",
+      "databases/" + dbId,
+      null,
+      "2022-06-28"
+    );
+    const names = Object.keys(r.properties || {});
+    notionPropNames = new Set(names);
+    log("  → Notion 属性清单：" + names.join("、"));
+  } catch (e) {
+    // ★ 读不到就【不启用白名单】★ → 保持旧行为（★ 宁可报错也不静默丢数据 ★）
+    notionPropNames = null;
+    log("  → ★ 读属性清单失败（★ 不启用白名单 ★）：" + String(e.message).slice(0, 80));
+  }
+}
+
+/**
+ * ★ 把要写的属性【过滤成库里真实存在的】★
+ *
+ * ★ ★★ 关键：★ 被过滤掉的属性要【记一笔】★★
+ * ★ ★★ 否则用户完全不知道「提醒同步不过去」是因为属性被删了 ★★★★
+ *
+ * @param {Object} props  待写的属性
+ * @returns {Object} 过滤后的属性
+ */
+function filterProps(props) {
+  if (!notionPropNames) return props;   // ★ 没启用白名单 → 原样返回 ★
+  const out = {};
+  const dropped = [];
+  for (const k of Object.keys(props || {})) {
+    if (notionPropNames.has(k)) out[k] = props[k];
+    else dropped.push(k);
+  }
+  if (dropped.length) {
+    log("  → ★ 跳过库里不存在的属性：" + dropped.join("、"));
+  }
+  return out;
+}
 
 // ════════════════════════════════════════════
 // ★ 一、读 Notion 侧 ★
@@ -313,6 +367,9 @@ async function readTodo() {
     }
     ts.forEach((t) => {
       t._list = l.displayName;
+      // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 记 listId ★】★★★ ★
+      // ★ ★★ 用途：★ 删任务时需要 listId（★ deleteTask 要 ★）★★
+      t._listId = l.id;
     });
     tasks.push(...ts);
     log("  → 列表「" + l.displayName + "」：" + ts.length + " 条");
@@ -340,6 +397,13 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
   // ★ ★★★ ★ ⇒ ★ 「ID 找不到」= 用户主动删除 ★ ★（★ 可靠判据 ★）★★
   const todoIdsAll = new Set();
   for (const t of todoTasks) todoIdsAll.add(t.id);
+
+  // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 「用户在 Notion 删除了」的 To Do 任务清单 ★】★★★ ★
+  // ★ ★★ 用途：★ Notion 页面没了 → ★ To Do 侧对应任务【也删掉】★★★ ★
+  // ★ ★★ ★ 目的：★ 实现「删除」的双向同步 ★★★★
+  // ★ ★★ ★ 没有它 → ★ Notion 删了 → ★ To Do 任务还在 → ★ 【被第四轮拉回】★★
+  // ★ ★★ ★ ★ → ★ Notion 里又出现一个同名页面 → ★ 「删了又出来」★★★ ★
+  const deletedInNotion = [];
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 「用户在 To Do 删除了」的页面清单 ★】★★★ ★
   // ★ ★★ 用途：★ 第三轮检出 → ★ 交给主同步把 Notion 侧标成完成 ★★
@@ -527,6 +591,46 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
   // ★ ★★ 【★ 2026-11-09 修：★ 候选必须【排除已完成的】★★★】★★
   // ★ ★★ 候选只取【未完成】的（★ completed 的排除掉 ★）★★
 
+  // ═══ ★★★ 【★ 2026-11-09 晚 新增：★ 第五轮 ★】★★★ ★
+  // ★ ★★★ 【★ Notion 侧删除 → To Do 侧也删 ★】★★★ ★
+  // ★ ★★
+  // ★ ★★ 原理：★ 基线里记了每条配对的 Notion 页面 ID（★ pid ★）★★★ ★
+  // ★ ★★ ★ 这一轮把 Notion 全部页面 ID 收集起来 → ★ 基线里的 pid 都不在 → ★ 页面没了 ★★★★
+  // ★ ★★
+  // ★ ★★ 【★ 为什么必须做这一步 ★】★★★ ★
+  // ★ ★★   ① 不做 → ★ Notion 删了 ★ To Do 任务【还在】→ ★ 用户看到「删了没反应」★★
+  // ★ ★★   ② 不做 → ★ 那个 To Do 任务会被【第四轮拉回】→ ★ Notion 里又冒出来 ★★★★
+  // ★ ★★      ★ → ★ 「删了又出来」★（★ 用户 2026-11-09 亲测报过 ★）★★
+  // ★ ★★
+  // ★ ★★ 【★ 防误伤：★ 多重确认 ★】★★★ ★
+  // ★ ★★   ① 基线里有这条（★ 且有 pid ★）★★
+  // ★ ★★   ② To Do 侧这个 ID【还在】（★ 不然两边都删了，★ 无需处理 ★）★★
+  // ★ ★★   ③ 【连续 5 分钟】页��都不在（★ 用基线 u 判断 ★）★★
+  // ★ ★★   ④ 同名页面在 Notion【也不存在】（★ 防止【改名/移动】被误判成删除 ★）★★
+  {
+    const livePageIds = new Set();
+    for (const p of allNotionRows || notionRows) livePageIds.add(p.id);
+    const gone = [];
+    for (const key of Object.keys(baseline || {})) {
+      const b = baseline[key];
+      if (!b || !b.pid) continue;
+      if (livePageIds.has(b.pid)) continue;        // ★ 页面还在 → ★ 不是删除 ★
+      if (!todoIdsAll.has(key)) continue;          // ★ To Do 侧也没了 → ★ 无需处理 ★
+      gone.push({ key: key, title: (b.n && b.n.title) || "" });
+    }
+    for (const g of gone) {
+      // ★ ④ 同名页面在 Notion 还有吗？★ 有 → ★ 可能是【改名/移动】★★
+      const sameTitleLive = (notionRows || []).filter(
+        (p) => C.norm(C.readNotionProp(p.properties || {}, "任务") || "") ===
+               C.norm(g.title)
+      );
+      if (sameTitleLive.length) continue;
+      // ★ ③ 连续多轮确认 ★
+      if (!C.confirmDeleted(baseline, g.key, Date.now())) continue;
+      deletedInNotion.push(g);
+    }
+  }
+
   // ★ 第三轮：★ Notion 有、To Do 没有 → 【判断是【新建】还是【用户在 To Do 删了】】★★
   // ★ ★★★ 【★ 2026-11-09 修：★ 加【删除】判据，★ 根治「删了又出来」★★★ ★
   // ★ ★★ 根因（★ 用户实测 + 与昨天稳定版的 diff ★）：★★
@@ -637,8 +741,20 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
     // ★ ★ 只处理【分类列表】里的活跃任务 ★
     const mainName = mainListName || "";
     let pulled = 0;
+    // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 「Notion 侧已删除」的 To Do 任务 ★】★★★ ★
+    // ★ ★★ 这些任务【绝不能被拉回 Notion】→ ★ 否则「删了又出来」★★★ ★
+    const deletedInNotionIds = new Set(
+      (deletedInNotion || []).map((x) => x.key)
+    );
     for (const t of todoTasks) {
       if (usedTodo.has(t.id)) continue;
+      if (deletedInNotionIds.has(t.id)) {
+        stat.skipped.push({
+          title: t.title,
+          action: "Notion 侧已删除 → ★ 不拉回（★ 防止删了又出来 ★）",
+        });
+        continue;
+      }
       // ★ 必须是【活跃】的 ★ → ★ 已完成的历史不拉 ★
       if (t.status === "completed") continue;
       // ★ ★★★ 【★ 2026-11-09 修：★ 默认列表也拉【有日期/提醒】的活跃任务 ★】★★★ ★
@@ -687,7 +803,11 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
   }
 
   stat.matched = pairs.filter((p) => p.notion && p.todo).length;
-  return { pairs: pairs, deletedInTodo: deletedInTodo };
+  return {
+    pairs: pairs,
+    deletedInTodo: deletedInTodo,
+    deletedInNotion: deletedInNotion,
+  };
 }
 
 // ════════════════════════════════════════════
@@ -833,24 +953,22 @@ function mergePair(pair, baseline) {
   // ★ ★★ ★ → ★ 表现为「从 To Do 侧勾选，★ Notion 侧没反应」★★★★ ★
   // ★ ★★ ★★ 现在：★ 只挡【除 status 外的字段】★★
   // ★ ★★ ★★ ★ status 必须传过去 ★ ★ ★（★ 它就是「完成」这个信息本身 ★）★★
+  // ★ ★★★★ 【★ 2026-11-09 晚 修：★ 「已完成」只【按字段】保护，★ 不再整块 return ★★★★ ★
+  // ★ ★★ 【★ 这是「取消勾选同步不了」的根因 ★】★★★ ★
+  // ★ ★★
+  // ★ ★★ 原来的写法（★ 整块 return ★）有三个致命问题：★★
+  // ★ ★★   ① To Do 侧一旦 completed → ★ 后面【所有字段】都不再参与合并 ★★★★
+  // ★ ★★      ★ → ★ 用户在 Notion【取消勾选】（完成→未开始）★ → ★ Notion 侧改了 ★★
+  // ★ ★★      ★ → ★ 但代码【根本不读】Notion 的新状态 ★★ → ★ 直接把「完成」写回去 ★★★★
+  // ★ ★★      ★ → ★ 表现为「取消勾选永远不生效」★★★★ ★
+  // ★ ★★   ② 标题/日期/优先级/提醒【全部被挡掉】→ ★ 「编辑修改」同步不了 ★★★★
+  // ★ ★★   ③ 基线里的 title/due/reminder 【不更新】→ ★ 基线与实际脱节 ★★★★
+  // ★ ★★
+  // ★ ★★ 正确做法（★ 同源教训：★ 保护要按字段精确 ★★）：★★
+  // ★ ★★   · 状态【始终】参与合并 → ★ 勾选和取消勾选【双向都能传】★★
+  // ★ ★★   · 只有【提醒/日期】对已完成任务【只读不写】→ ★ 防 Graph 抖动 ★★★★
+  // ★ ★★   · 标题/优先级【照常同步】→ ★ 编辑能过去 ★★★★
   const todoDone = !!(t && t.status === "completed");
-  if (todoDone) {
-    // ★ ★★ 只把【完成状态】传过去 ★★
-    const doneStatus = C.FIELD_MAP.status.mapBack.completed;
-    const nStat = n ? n.status : null;
-    const pullPropsDone = {};
-    // ★ ★ Notion 侧还没标完成 → ★ 拉回去（★ 这就是「勾选完成」的传递通道 ★）★★
-    if (nStat !== doneStatus) {
-      pullPropsDone[C.FIELD_MAP.status.notion] = { status: { name: doneStatus } };
-    }
-    return {
-      actions: { push: null, pull: null, conflicts: [] },
-      pushPatch: {},
-      pullProps: pullPropsDone,
-      key,
-      final: { status: doneStatus },
-    };
-  }
 
   const actions = { push: null, pull: null, conflicts: [] };
   // ★ ★★ 合并后的最终值（★ 写基线要用这个，★ 不是同步前的旧值 ★）★★
@@ -948,7 +1066,21 @@ function mergePair(pair, baseline) {
         : f.cmp === "reminder"
         ? !C.sameMoment(f.tVal, m.value, false, false)
         : f.tVal !== m.value;
-    if (m.action === "push" && needPush) {
+    // ★ ★★★ 【★ 2026-11-09 晚 修：★ 已完成任务的【提醒/日期】不写 ★】★★★ ★
+    // ★ ★★ 原因（★ 实测 ★）：★★
+    // ★   ★ 已完成任务在 To Do 侧【仍保留 reminderDateTime】，★ 但 Graph 不再更新它 ★★
+    // ★   ★ ★ → ★ 每轮都判「改了」→ ★ 反复推送【已过期的时间点】★★
+    // ★ ★★ ⇒ ★ 只挡【提醒/日期】这两个字段 ★★（★ 状态/标题/优先级照常 ★★）★★
+    // ★ ★★★ ★ 挡【状态】就会导致「取消勾选」被写回去 ★★★★
+    const skipPush =
+      todoDone && (f.name === "reminder" || f.name === "due");
+    if (skipPush) {
+      stat.skipped.push({
+        title: pair.notion ? pair.notion.title : "",
+        action: "已完成任务：★ 不推送「" + f.name + "」（★ 防 Graph 抖动 ★）",
+      });
+    }
+    if (m.action === "push" && needPush && !skipPush) {
       const mm = C.FIELD_MAP[f.name === "title" ? "title" : f.name];
       if (f.name === "title") pushPatch.title = m.value;
       else if (f.name === "status" && C.FIELD_MAP.status.map[m.value])
@@ -1022,7 +1154,17 @@ function mergePair(pair, baseline) {
         : f.cmp === "reminder"
         ? !C.sameMoment(f.nVal, m.value, false, false)
         : f.nVal !== m.value;
-    if (m.action === "pull" && needPull) {
+    // ★ ★★★ 【★ 2026-11-09 晚 修：★ 已完成任务的【提醒/日期】不写回 ★】★★★ ★
+    // ★ ★★ 同上：★ 防止把【过期时间点】推回 Notion ★★★★
+    const skipPull =
+      todoDone && (f.name === "reminder" || f.name === "due");
+    if (skipPull) {
+      stat.skipped.push({
+        title: pair.notion ? pair.notion.title : "",
+        action: "已完成任务：★ 不写回「" + f.name + "」（★ 防 Graph 抖动 ★）",
+      });
+    }
+    if (m.action === "pull" && needPull && !skipPull) {
       if (f.name === "title")
         pullProps[C.FIELD_MAP.title.notion] = {
           title: [{ text: { content: m.value || "" } }],
@@ -1173,9 +1315,9 @@ async function runSync(pairs, todoCtx, baseline) {
           const payload = notionToTodoTask(pair.notion);
           const created = await client.createTask(wantList.id, payload);
           // ★ 回写 ToDo ID 到 Notion（★ 下次就能精确配对 ★）★★
-          await nc.updatePage(pair.notion.pageId, {
+          await nc.updatePage(pair.notion.pageId, filterProps({
             "ToDo ID": { rich_text: [{ text: { content: created.id } }] },
-          });
+          }));
           stat.created.push({
             title,
             action: "新建到「" + wantList.displayName + "」",
@@ -1190,7 +1332,7 @@ async function runSync(pairs, todoCtx, baseline) {
           const props = todoToNotionProps(pair.todo);
           const created = await nc.createPage(
             nc.bareDataSourceId(cfg.notionDbId),
-            props
+            filterProps(props)
           );
           stat.created.push({ title, action: "从 To Do 拉回 Notion" });
         } else {
@@ -1224,7 +1366,7 @@ async function runSync(pairs, todoCtx, baseline) {
         if (DRY) {
           stat.pulled.push({ title, fields: Object.keys(m.pullProps).join("、") });
         } else {
-          await nc.updatePage(pair.notion.pageId, m.pullProps);
+          await nc.updatePage(pair.notion.pageId, filterProps(m.pullProps));
           stat.pulled.push({
             title,
             fields: Object.keys(m.pullProps).join("、"),
@@ -1308,12 +1450,67 @@ async function runSync(pairs, todoCtx, baseline) {
         C.setBaseline(baseline, m.key, nState, tState, {
           nT: Date.parse(pair.notion.lastEdited || 0),
           tT: Date.parse(pair.todo.lastModifiedDateTime || 0),
+          // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 记 Notion 页面 ID ★】★★★ ★
+          // ★ ★★ 用途：★ 检出「用户在 Notion 删了页面」→ ★ To Do 侧也删 ★★★★
+          pid: (pair.notion && pair.notion.pageId) || "",
         });
       }
     } catch (e) {
       stat.errors.push({ title, msg: String(e.message).slice(0, 160) });
     }
   }
+}
+
+/**
+ * ★★★ 【★ Notion 侧删除 → To Do 侧也删 ★】★★★ ★
+ *
+ * ★ ★★ 为什么需要（★ 用户诉求：★ 删除也要同步 ★）：★★
+ * ★   ★ Notion 页面被删 → ★ To Do 任务【还在】→ ★ 用户看到「删了没反应」★★
+ * ★   ★ ★ 而且那个任务会被【第四轮拉回】→ ★ Notion 里又冒出来 ★★★★
+ * ★ ★★ ⇒ ★ 必须把 To Do 侧的对应任务也删掉 ★★★★
+ *
+ * @param {Array}  deletedList  [{ key: toDoId, title }]
+ * @param {Object} todoCtx      To Do 上下文
+ * @returns {Number} 删了几条
+ */
+async function handleDeletedInNotion(deletedList, todoCtx) {
+  if (!deletedList || !deletedList.length) return 0;
+  const client = todoCtx.client;
+  let n = 0;
+  for (const d of deletedList) {
+    const title = d.title || "(无标题)";
+    const t = todoCtx.tasks.find((x) => x.id === d.key);
+    if (!t) continue;                    // ★ To Do 侧已经没了 ★
+    // ★ listId：★ 优先用任务自带的 ★ → ★ 兜底用映射表反查 ★
+    const listId = t._listId ||
+      (todoCtx.targets.find((l) => l.displayName === t._list) || {}).id;
+    if (!listId) {
+      stat.errors.push({ title, msg: "找不到所属列表，★ 无法删除 ★" });
+      continue;
+    }
+    if (DRY) {
+      stat.deleted.push({
+        title,
+        action: "Notion 已删除 → To Do 也删除（干跑）",
+      });
+      n++;
+      continue;
+    }
+    try {
+      await client.deleteTask(listId, t.id);
+      stat.deleted.push({
+        title,
+        action: "Notion 已删除 → To Do 也删除",
+      });
+      n++;
+    } catch (e) {
+      stat.errors.push({
+        title,
+        msg: "删除 To Do 失败：" + String(e.message).slice(0, 140),
+      });
+    }
+  }
+  return n;
 }
 
 async function handleDeletedInTodo(deletedList) {
@@ -1330,9 +1527,9 @@ async function handleDeletedInTodo(deletedList) {
       continue;
     }
     try {
-      await nc.updatePage(d.page.id, {
+      await nc.updatePage(d.page.id, filterProps({
         [C.FIELD_MAP.status.notion]: { status: { name: "完成" } },
-      });
+      }));
       stat.deleted.push({
         title,
         action: "To Do 已删除 → Notion 标为完成",
@@ -1439,9 +1636,9 @@ async function relocateAll(notionRows, todoCtx, baseline) {
             action: "ID 改指向「" + wantName + "」里的那条（干跑）",
           });
         } else {
-          await nc.updatePage(page.id, {
+          await nc.updatePage(page.id, filterProps({
             "ToDo ID": { rich_text: [{ text: { content: target.id } }] },
-          });
+          }));
           stat.moved.push({
             title,
             action: "ID 改指向「" + wantName + "」里的那条",
@@ -1540,9 +1737,9 @@ async function relocateAll(notionRows, todoCtx, baseline) {
     } else {
       const mv = await client.moveTask(fromList.id, src.id, wantList.id);
       if (mv.ok && mv.newTask) {
-        await nc.updatePage(page.id, {
+        await nc.updatePage(page.id, filterProps({
           "ToDo ID": { rich_text: [{ text: { content: mv.newTask.id } }] },
-        });
+        }));
         // ★ 目标列表的缓存也要更新 ★
         mv.newTask._list = wantName;
         tasksByList[wantName].push(mv.newTask);
@@ -1908,6 +2105,20 @@ async function main() {
   const notionData = await readNotion();
   const todoCtx = await readTodo();
 
+  // ★ ★★★ 【★ 2026-11-09 晚 修：★ 清理基线僵尸条目【要放在配对【之前】★】★★★ ★
+  // ★ ★★★★ 【★ 这是「删除同步一直不生效」的第二个根因 ★】★★★★ ★
+  // ★ ★★ 原来 prune 在 runSync【之后】★ → ★ 下一轮 buildPairs 时 ★★★★
+  // ★ ★★ ★ 条目【已经被清掉】★ → ★ confirmDeleted 拿不到判据 ★★★★
+  // ★ ★★ ★ ★ → ★ 永远判不出删除 ★★★★
+  {
+    const liveIds = new Set();
+    for (const t of todoCtx.tasks) liveIds.add(t.id);
+    const pruned = C.pruneBaseline(baseline, liveIds, Date.now());
+    if (pruned > 0) {
+      log("  → 清理基线僵尸条目：" + pruned + " 条");
+    }
+  }
+
   log("【3/5】配对…");
   const built = buildPairs(
     notionData.kept,
@@ -1918,11 +2129,20 @@ async function main() {
   );
   const pairs = built.pairs;
   const deletedInTodo = built.deletedInTodo || [];
+  const deletedInNotion = built.deletedInNotion || [];
   log(
     "  → 配对成功 " + stat.matched + " 组，新建 " +
     (pairs.filter((p) => p.isNew).length + pairs.filter((p) => p.isNewFromTodo).length) +
     " 组"
   );
+
+  // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 处理「用户在 Notion 删除了页面」 ★】★★★ ★
+  // ★ ★★ 目的：★ 让【删除】也能【双向】同步 ★★★★
+  if (deletedInNotion.length) {
+    log("  → ★ 检出 Notion 已删除：" + deletedInNotion.length + " 条");
+    const delT = await handleDeletedInNotion(deletedInNotion, todoCtx);
+    log("    → 已把 To Do 侧对应任务删除：" + delT + " 条");
+  }
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 处理「用户在 To Do 删除了任务」 ★】★★★ ★
   // ★ ★★ 这是「删了又出来」的根治点：★ 检出后【绝不重建】★，只把 Notion 标成完成 ★★
@@ -1933,18 +2153,6 @@ async function main() {
   }
 
   await runSync(pairs, todoCtx, baseline);
-
-  // ★ ★★★ 【★ 2026-11-09 晚新增：★ 清理基线里的僵尸条目 ★】★★★ ★
-  // ★ ★★ 僵尸 = ★ 已删除任务的残留记录 ★★
-  // ★ ★★ 危害：★ 它们让基线越来越脏，★ 且可能干扰同名任务的配对 ★★
-  {
-    const liveIds = new Set();
-    for (const t of todoCtx.tasks) liveIds.add(t.id);
-    const pruned = C.pruneBaseline(baseline, liveIds, Date.now());
-    if (pruned > 0) {
-      log("  → 清理基线僵尸条目：" + pruned + " 条");
-    }
-  }
 
   // ★ ★★ 列表归位（★ 独立一轮，★ 类别 ↔ 列表 联动 ★）★★
   // ★ ★ 放在主同步【之后】★★
