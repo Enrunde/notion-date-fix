@@ -904,7 +904,16 @@ function mergePair(pair, baseline) {
         {
           const remStr = String(final.reminder || "");
           const val = C.notionDateWithMoment(m.value, remStr);
-          if (val) pullProps[C.FIELD_MAP.due.notion] = { date: { start: val } };
+          // ★ ★★★★ 【★ 保护：★ 值没变就【不写】★】★★★★ ★
+          // ★ ★★ 原因（★ 用户实测踩出来的 ★）：★★
+          // ★   ★ Notion 界面上手动设的【闹钟图标】依附在 date 属性上 ★
+          // ★   ★ ★ ★ PATCH 一次 date → ★ 客户端的原生提醒可能被冲掉 ★★
+          // ★   ★ ★ ★ 而 API 读不到也写不了它（★ 实测 5 种写法全被拒 ★）★★
+          // ★   ★ ★ ★ ⇒ ★ 【值相同就绝对不 PATCH】★★
+          // ★   ★ ★ ★ ★ ★ 这是保住原生闹钟的唯一办法 ★★
+          const cur = n && n.due ? String(n.due) : "";
+          const same = C.sameMoment(cur, val, false, false);
+          if (val && !same) pullProps[C.FIELD_MAP.due.notion] = { date: { start: val } };
         }
       else if (f.name === "reminder")
         // ★ ★ 拉回 Notion：★ 写进【「提醒时间」属性】★★
@@ -913,12 +922,21 @@ function mergePair(pair, baseline) {
         {
           const bj = String(m.value || "");
           const hasTime = /T\d{2}:\d{2}/.test(bj);
-          if (hasTime) {
-            const remProp = notionReminderProp(bj);
-            if (remProp) pullProps[C.FIELD_MAP.reminder.notion] = remProp;
-          } else {
-            // ★ ★★ 提醒被清空 → ★ 也清掉 Notion 上的提醒 ★★
-            pullProps[C.FIELD_MAP.reminder.notion] = { date: null };
+          // ★ ★★ 【★ 保护：★ 值没变就【不写】★★ ★
+          // ★ ★★ 原因：★ PATCH date 属性会冲掉客户端的原生闹钟标记 ★★
+          const cur = n && n.reminderRaw ? String(n.reminderRaw) : "";
+          const want = hasTime ? C.notionMomentValue(bj) : "";
+          const same = hasTime
+            ? C.sameMoment(cur, want, false, false)
+            : !cur;
+          if (!same) {
+            if (hasTime) {
+              const remProp = notionReminderProp(bj);
+              if (remProp) pullProps[C.FIELD_MAP.reminder.notion] = remProp;
+            } else {
+              // ★ ★★ 提醒被清空 → ★ 也清掉 Notion 上的提醒 ★★
+              pullProps[C.FIELD_MAP.reminder.notion] = { date: null };
+            }
           }
         }
     }
