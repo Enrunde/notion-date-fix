@@ -207,6 +207,29 @@ async function readSchema() {
   return { titleKey: null, dateKey: "日期" };
 }
 
+/**
+ * ★★★ 这个条目是不是已经由【To Do 同步】接管了 ★★★
+ *
+ * ★★★★ 【★ 2026-11-09 新增 ★★★★】★★★★ ★
+ * ★ 背景：★ Notion 的重复模板每天凌晨生成新条目，★ 模板把日期一起搬过来，★★
+ * ★        ★ 日期停在老日子 → ★ 所以以前要用这个脚本改期 ★★
+ * ★ 现在：★ 用户改成【在 To Do 里设重复】，★ To Do 同步会自己管日期 ★★
+ * ★        ★ 而这个脚本和 To Do 同步【改的是同一个库的同一个字段】★★
+ * ★        ★ ⇒ ★ 两边抢着写 → ★ 互相干扰 ★★
+ * ★ ⇒ ★ 判据：★ 有「To Do ID」= ★ 已配对 = ★ 日期归 To Do 同步管 ★★
+ * ★ ⇒ ★ 本脚本【跳过】这类条目 ★★
+ *
+ * @param p Notion 页面
+ * @returns {Boolean}
+ */
+function isManagedByTodoSync(p) {
+  const props = p.properties || {};
+  const idProp = props["ToDo ID"];
+  if (!idProp) return false;
+  const txt = (idProp.rich_text || []).map((x) => x.plain_text || "").join("").trim();
+  return !!txt;
+}
+
 // ─────────────────────────────────────────────
 // 时间工具（北京时间）
 // ─────────────────────────────────────────────
@@ -437,8 +460,20 @@ function saveNewTasks(newNames) {
       dv: dv || null,
       genDay: g.day,
       genHm: g.hm,
+      // ★ ★★★ 【★ 2026-11-09 新增 ★】★★★ ★
+      // ★ 已被 To Do 同步接管的条目 → ★ 日期归同步管，★ 本脚本不碰 ★
+      managedByTodo: isManagedByTodoSync(p),
     };
   });
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ 统计并排除【To Do 同步已接管】的条目 ★】★★★ ★
+  // ★ 原因：★ To Do 同步和本脚本改的是【同一个库的同一个「日期」字段】★★
+  // ★        ★ 两边都改 → ★ 互相覆盖 → ★ 用户说的「受影响」★★
+  // ★ 现在：★ 日期由 To Do 同步单方面负责，★ 本脚本只管【没被接管的】★★
+  const managedCount = items.filter((x) => x.managedByTodo).length;
+  if (managedCount) {
+    console.log("  ★ 已由 To Do 同步接管的条目：" + managedCount + " 条（★ 本脚本跳过 ★）");
+  }
 
   // ── 批次识别 ──
   // 先统计：每个标题出现在几个不同的生成日（重复任务的自证特征）
@@ -485,6 +520,11 @@ function saveNewTasks(newNames) {
     c.items.forEach((x) => {
       autoIds.add(x.id);
       clusterOf.set(x.id, { genDay: x.genDay, size: c.items.length, why });
+      // ★ ★★★ 【★ 2026-11-09 改：★ 自学习不再收录【To Do 同步已接管】的任务 ★】★★★ ★
+      // ★ 原因：★ 重复任务以后都在 To Do 设置，★ 日期由 To Do 同步管 ★★
+      // ★        ★ 若继续把「多日重复」的任务名加进名单，★ ★
+      // ★        ★ 这个脚本就会越管越多，★ 迟早和同步抢同一个字段 ★★
+      if (x.managedByTodo) return;
       // 自学习：把这一批里出现的新任务名记下来
       if (x.title && KNOWN_TASKS.indexOf(x.title) < 0 &&
           newNames.indexOf(x.title) < 0) {
@@ -506,7 +546,7 @@ function saveNewTasks(newNames) {
 
   // ── 逐条判定 ──
   const plan = [];
-  const stats = { 已正确: 0, 非批次: 0, 排除: 0, 无日期: 0, 未来: 0, 范围外: 0 };
+  const stats = { 已正确: 0, 非批次: 0, 排除: 0, 无日期: 0, 未来: 0, 范围外: 0, 同步接管: 0 };
 
   for (const it of items) {
     if (!it.dv || !it.dv.start) { stats.无日期++; continue; }
@@ -516,6 +556,13 @@ function saveNewTasks(newNames) {
     if (it.ts > now + 60000) { stats.未来++; continue; }
     if (EXCLUDED.indexOf(it.title) >= 0) { stats.排除++; continue; }
     if (BACKFILL && it.genDay !== BACKFILL) { stats.非批次++; continue; }
+
+    // ★ ★★★ 【★ 2026-11-09 新增：★ 跳过【To Do 同步已接管】的条目 ★】★★★ ★
+    // ★ 原因：★ To Do 同步和本脚本改【同一个库的同一个「日期」字段】★★
+    // ★        ★ 两边都改 → ★ 互相覆盖 → ★ 这就是用户说的「受影响」★★
+    // ★ 现在：★ 日期由 To Do 同步负责（★ 它更准，★ 粒度到天 ★），★★
+    // ★        ★ 本脚本只管【To Do 没接管的】（★ 如纯 Notion 模板条目 ★）★★
+    if (it.managedByTodo) { stats.同步接管++; continue; }
 
     const target = computeTarget(it.dv, it.genDay);
     if (!target) { stats.已正确++; continue; }
@@ -534,7 +581,7 @@ function saveNewTasks(newNames) {
     " ｜ 需修正 " + plan.length);
   console.log("  已正确 " + stats.已正确 + " ｜ 非自动生成 " + stats.非批次 +
     " ｜ 显式排除 " + stats.排除 + " ｜ 无日期 " + stats.无日期 +
-    " ｜ 范围外 " + stats.范围外);
+    " ｜ 范围外 " + stats.范围外 + " ｜ To Do 同步接管 " + stats.同步接管);
   console.log("──────────────────────────────────────────────────────────");
 
   if (plan.length) {
