@@ -393,23 +393,34 @@ function toGraphDate(val, endOfDay) {
 /**
  * ★★★ 计算一条任务的提醒时刻 ★★★
  *
- * ★ 规则：★
- * ★   ① 只认「提醒时间」属性（★ Notion 侧唯一权威源 ★）★★
- * ★   ② 没有 → ★ 不提醒 ★
+ * ★★★★ 【★ 2026-11-09 定稿：★ 套 Notion 原生格式 ★】★★★★ ★
+ * ★
+ * ★ ★★ 用户截图指明：★「日期、如果设置了具体时间就显示时间、如果有提醒就加一个闹钟图标」★★
+ * ★ ★★ ⇒ ★ Notion 的【一个 date 属性】本来就能同时承载日期和时刻 ★★
+ * ★ ★★ ⇒ ★ 闹钟图标是 Notion 对【带时刻的 date 属性】的原生渲染 ★★
+ * ★ ★★ ⇒ ★ 【不需要】另开一列 ★★
+ * ★
+ * ★ ★★ 所以规则很简单：★★
+ * ★   「日期」= 任务日期（★ 纯日期 ★）★★
+ * ★        有提醒时 → ★ 带上提醒时刻 → ★ Notion 显示"11月9日 13:30" ★★
+ * ★
+ * ★ ★★ 【★ 提前一天提醒 ★】★★
+ * ★   提醒（11-20 16:00）vs 到期日（11-21）★ ★ ★
+ * ★   ★ 这种情况【时刻写不进「日期」】（★ 一天只有一个时刻 ★）★★
+ * ★   ★ → ★ 只写日期 11-21，★ 提醒时刻留在 To Do（★ 真源 ★）★★
+ * ★   ★ → ★ 下次同步会重新算，★ 不会丢 ★★
  *
- * ★★★ 【★ 2026-11-09 改：★ 不再从「日期」的时刻推断提醒 ★】★★★ ★
- * ★   原来：★ 「日期」带时刻时，★ 就把它当成提醒 ★
- * ★   ★★ 后果：★ Notion 日期里的时刻【其实是 To Do 的提醒时刻】★★
- * ★        ★ → 提醒被写回「日期」→ ★ 「提醒时间」永远空着 ★★
- * ★        ★ → 提醒永远同步不到 Notion（★ 用户反馈 ★）★★
- * ★   现在：★ 「日期」只管到期日（★ 纯日期 ★），★「提醒时间」专门管提醒 ★★
- *
- * @param dueVal      Notion 的「日期」值（★ 已不再用于推断提醒 ★）
- * @param reminderVal Notion 的「提醒时间」值
+ * @param dueVal      Notion 的「日期」值
+ * @param reminderVal Notion 的「提醒时间」值（★ 兼容旧数据 ★）
  */
 function computeReminder(dueVal, reminderVal) {
+  // ★ 优先看「日期」里的时刻（★ Notion 原生格式 ★）★★
+  const fromDue = dueVal ? bjMoment(dueVal, false) : "";
+  if (fromDue && /T\d{2}:\d{2}$/.test(fromDue)) {
+    return { dateTime: fromDue + ":00", timeZone: "China Standard Time" };
+  }
+  // ★ 兼容旧数据：只有「提醒时间」属性 ★
   if (reminderVal) {
-    // ★ ★ Notion 侧的值可能带 +08:00 / +00:00 偏移 → ★ bjMoment 会正确换算 ★
     const bj = bjMoment(reminderVal, false);
     if (bj && /T\d{2}:\d{2}$/.test(bj)) {
       return { dateTime: bj + ":00", timeZone: "China Standard Time" };
