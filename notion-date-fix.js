@@ -97,15 +97,29 @@ const DRY = !has("--执行");
  * ★
  * ★ ★★ 将来若要恢复：★ 把 DISABLED 改成 false 即可 ★★
  */
-const DISABLED = true;
+/**
+ * ★ ★★★★ 停用开关 ★★★★ ★
+ *
+ * ★ ★★ 2026-11-10 重新启用的原因（★ 用户实测确认 ★）：★★
+ * ★   ① To Do 推送带提醒的任务到 Notion，★ 只能带上【时间】★ → ★ 挂不上闹钟图标 ★★
+ * ★   ② Notion 设置的提醒时间 → 推送到 To Do ★ → ★ 完全正常 ★★
+ * ★   ③ ⇒ ★ **带提醒的任务只能从 Notion 侧做** ★★
+ * ★   ④ 而 Notion 的重复模板生成任务时，★ 日期格会【冻结】★★
+ * ★      → ★ 必须靠本脚本把日期修正回「生成当天 + 原时刻」★★
+ * ★   ⑤ ⇒ ★ 本脚本【重新启用】★★
+ * ★
+ * ★ ★★ 与 To Do 同步的冲突如何避免：★★
+ * ★   ★ 本脚本只处理【没被 To Do 接管】的条目（★ isManagedByTodoSync ★）★★
+ * ★   ★ 已被接管的（★ 有 ToDo ID ★）→ ★ 日期归同步管 ★★ → ★ 本脚本不碰 ★★
+ * ★   ★ ⇒ ★ 两边【职责分离】，★ 不会互相覆盖 ★★★★
+ */
+const DISABLED = false;
 if (DISABLED) {
   console.log("");
   console.log("============================================================");
   console.log("  Notion 重复任务日期自动修正 · 【已停用】");
   console.log("");
-  console.log("  ★ 重复任务已由 To Do 自己管理（Graph recurrence）★★");
-  console.log("  ★ ★ 本脚本与 To Do 同步改同一个 Notion 库，★ 继续跑会互相覆盖 ★★");
-  console.log("  ★ ★ 需要时可在代码里把 DISABLED 改成 false 恢复 ★★");
+  console.log("  ★ 需要时可在代码里把 DISABLED 改成 true 停用 ★★");
   console.log("============================================================");
   console.log("");
   process.exit(0);
