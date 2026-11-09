@@ -2055,7 +2055,15 @@ async function syncAllSubtasks(notionRows, todoCtx, pairs) {
 
       // ★ ★★ 反向：★ To Do 里勾了 → Notion 正文也打勾 ★★
       // ★ ★★ 只在【To Do 侧更新过】时才回写，★ 避免和上面的推送打架 ★★
-      if (r.backToNotion > 0) {
+      // ★ ★★★★ 【★ 2026-11-10 新增：★ 重建过的这一轮【不回写】★★★★ ★
+      // ★ ★★★★ ★ 原因：★ 重建时 To Do 侧被清空重写，★ 状态是临时的 ★★★★
+      // ★ ★★★★ ★ ★ 回写会把 Notion 的勾选状态污染 ★★ → ★ 死循环 ★★★★
+      if (r.skipBackToNotion) {
+        stat.subtasks.push({
+          title,
+          action: "★ 本轮重建过 → ★ 跳过回写 Notion（★ 防污染 ★）",
+        });
+      } else if (r.backToNotion > 0) {
         try {
           const items = await client.checklistItems(tdListId, td.id);
           const stateMap = SUB.buildCheckStateFromTodo(items);
