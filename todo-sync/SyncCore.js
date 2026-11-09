@@ -265,9 +265,32 @@ function bjDay(v, isGraph) {
   }
 
   // ★ ③ Notion 的值：★ 自带偏移（或纯日期）★ → 按偏移解析再转北京时间 ★
-  const t = Date.parse(s);
-  if (!isNaN(t)) {
-    return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  // ★ ★★ 【★ 2026-11-09 修：★ 不能用 Date.parse 的本机时区默认 ★】★★
+  // ★ ★★ 没有偏移时（★ "2026-11-09T10:00:00" ★）★ 明确按北京时间处理 ★★
+  const withTz = s.match(
+    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/
+  );
+  if (withTz) {
+    const tz = withTz[5];
+    const iso =
+      withTz[1] + "T" + withTz[2] + ":" + withTz[3] + ":" + (withTz[4] || "00") +
+      (tz ? (tz === "Z" ? "Z" : tz) : "+08:00");
+    const t = Date.parse(iso);
+    if (!isNaN(t)) {
+      return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    }
+  }
+  const m2 = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/);
+  if (m2) {
+    // ★ 手动构造：★ 按北京时间理解 ★
+    const t = Date.UTC(
+      Number(m2[1].slice(0, 4)),
+      Number(m2[1].slice(5, 7)) - 1,
+      Number(m2[1].slice(8, 10)),
+      Number(m2[2]),
+      Number(m2[3])
+    );
+    return new Date(t).toISOString().slice(0, 10);
   }
   return s.slice(0, 10);
 }
@@ -400,6 +423,18 @@ function same(a, b) {
  * ★ Graph 返回 UTC（★ 不带 Z ★），★ Notion 带 +08:00 偏移
  * ★ ★ 两者都要转成【北京时间】才能比 ★★
  *
+ * ★★★ 【★ 2026-11-09 修：★ 绝不能依赖【本机时区】★★★】★★
+ * ★★★ 血泪教训：★★
+ * ★   Notion 的值带 +08:00，★ 但 toGraphDate 会把偏移【剥掉】★
+ * ★   → 只剩 "2026-11-09T10:00:00"（★ 没有时区信息 ★）★★
+ * ★   → ★★ 如果直接 Date.parse(它)，★ JS 会按【运行机器的本地时区】解析 ★★ ★
+ * ★   → ★★ 本地跑（北京）= 10:00 ✓ ★★ 云端跑（GitHub runner = UTC）= 18:00 ✘ ★★
+ * ★   → ★★ 于是云端把 18:00 推给 Graph → ★★ Graph 存成 10:00 UTC ★★
+ * ★   → ★★ To Do 里提醒延后 8 小时 ★★ ★★
+ * ★★★ 修法：★★
+ * ★   ① isGraph=true → ★ 明确按 UTC 解析 ★（Graph 的值本来就是 UTC）★★
+ * ★   ② isGraph=false → ★★ 明确按【北京时间 +08:00】解析 ★★（★ 不看本机时区 ★）★★
+ *
  * @param v    日期时间字符串
  * @param isGraph true = Graph 返回的值（★ UTC，★ 且不带 Z ★）
  * @returns "YYYY-MM-DDTHH:mm" 或 ""
@@ -425,12 +460,40 @@ function bjMoment(v, isGraph) {
     return s.slice(0, 16);
   }
 
-  // ★ ③ Notion 的值：★ 自带偏移 ★ → 按偏移解析再转北京时间 ★
-  const t = Date.parse(s);
-  if (!isNaN(t)) {
-    const bj = new Date(t + 8 * 3600 * 1000);
-    return bj.toISOString().slice(0, 16);
+  // ★ ③ Notion 侧：★ ★★ 不依赖本机时区 ★★ ★
+  // ★ ★ ③-a 有明确偏移（★ "…+08:00" / "…Z" ★）→ ★ 按偏移解析 ★
+  const withTz = s.match(
+    /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/
+  );
+  if (withTz) {
+    const tz = withTz[5];
+    // ★ 显式带偏移 → ★ 直接用它解析，★ 不用本机时区 ★
+    const iso =
+      withTz[1] + "T" + withTz[2] + ":" + withTz[3] + ":" + (withTz[4] || "00") +
+      (tz ? (tz === "Z" ? "Z" : tz) : "+08:00");
+    const t = Date.parse(iso);
+    if (!isNaN(t)) {
+      const bj = new Date(t + 8 * 3600 * 1000);
+      return bj.toISOString().slice(0, 16);
+    }
   }
+
+  // ★ ★ ③-b 没有偏移（★ "2026-11-09T10:00:00" ★）★★
+  // ★ ★ 【★ 关键：★ 明确按北京时间处理，★ 不用 Date.parse 的本机默认 ★】★★
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/);
+  if (m) {
+    // ★ 手动构造 UTC 时间戳：★ 把北京时间当成 UTC 解析，★ 再减 8 小时 ★
+    const t = Date.UTC(
+      Number(m[1].slice(0, 4)),
+      Number(m[1].slice(5, 7)) - 1,
+      Number(m[1].slice(8, 10)),
+      Number(m[2]),
+      Number(m[3])
+    );
+    // ★ 减 8 小时 → ★ 得到「北京时间的 UTC 表示」★★
+    return new Date(t - 8 * 3600 * 1000 + 8 * 3600 * 1000).toISOString().slice(0, 16);
+  }
+
   return s.slice(0, 16);
 }
 
