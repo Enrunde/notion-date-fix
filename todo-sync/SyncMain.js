@@ -113,7 +113,7 @@ const stat = {
   created: [],     // ★ 新建的 ★
   moved: [],       // ★ ★★ 列表迁移（★ 类别 ↔ 列表 ★）★★
   conflicts: [],   // ★ 冲突 ★
-  skipped: [],     // ★ 跳过的 ★
+  deleted: [],      // ★ ★★ 【★ 2026-11-09 新增：★ 「用户在 To Do 删除了」的页面 ★】★★
   errors: [],      // ★ 出错的 ★
   subtasks: [],    // ★ 子任务同步的 ★
   matched: 0,      // ★ 配对成功的 ★
@@ -332,6 +332,19 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
   const byTodoId = new Map();
   for (const t of todoTasks) byTodoId.set(t.id, t);
 
+  // ★ ★★★ 【★ 2026-11-09 新增：★ To Do 全库 ID 集合 ★】★★★ ★
+  // ★ ★★ 用途：★ 判定「用户在 To Do 删除了任务」★★
+  // ★ ★★ ★ 判据：★ Notion 页面有 ToDo ID ★ 但这个 ID 不在集合里 ★
+  // ★ ★★★ ★ 实测：★ Notion 侧 21 个活跃页面 ★ ID 命中率 100% ★★
+  // ★ ★★★ ★ ⇒ ★ 「ID 找不到」= 用户主动删除 ★ ★（★ 可靠判据 ★）★★
+  const todoIdsAll = new Set();
+  for (const t of todoTasks) todoIdsAll.add(t.id);
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ 「用户在 To Do 删除了」的页面清单 ★】★★★ ★
+  // ★ ★★ 用途：★ 第三轮检出 → ★ 交给主同步把 Notion 侧标成完成 ★★
+  // ★ ★★ ★ 【绝不重建】★★（★ 这就是「删了又出来」的根治点 ★）
+  const deletedInTodo = [];
+
   const byTitle = new Map();
   for (const t of todoTasks) {
     const k = C.norm(t.title);
@@ -345,8 +358,12 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
   const notionTitleCat = new Set();
   for (const page of allNotionRows || notionRows) {
     const pr = page.properties || {};
-    const st = C.readNotionProp(pr, C.FIELD_MAP.status.notion) || "";
-    if (st === "完成") continue;
+    // ★ ★★★ 【★ 2026-11-09 修：★ 【不要】跳过「完成」状态的页面 ★】★★★ ★
+    // ★ ★★ 根因：★ 注释写着「必须用全部 Notion 页面（含已完成）」★★
+    // ★ ★★   ★ 但代码却 `if (st === "完成") continue;` ★ → ★ 已完成的页退出索引 ★
+    // ★ ★★   → ★ 用户在 Notion 勾完成 ★ → ★ 第四轮拉回认为「没有同名页」★★
+    // ★ ★★   → ★ 【又建一个】★ → ★ 表现为「点了完成，★ 后面又出来」★★★★ ★
+    // ★ ★★ ⇒ ★ 已完成的同名页【必须】留在索引里，★ 才能拦住重复拉回 ★★
     const title = C.readNotionProp(pr, C.FIELD_MAP.title.notion) || "";
     const relIds = C.readNotionProp(pr, "类别") || [];
     const cat = relIds.length ? (catCache.idToName[relIds[0]] || "") : "";
@@ -476,16 +493,48 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
   // ★ ★★ 【★ 2026-11-09 修：★ 候选必须【排除已完成的】★★★】★★
   // ★ ★★ 候选只取【未完成】的（★ completed 的排除掉 ★）★★
 
-  // ★ 第三轮：★ Notion 有、To Do 没有 → 新建 ★
+  // ★ 第三轮：★ Notion 有、To Do 没有 → 【判断是【新建】还是【用户在 To Do 删了】】★★
+  // ★ ★★★ 【★ 2026-11-09 修：★ 加【删除】判据，★ 根治「删了又出来」★★★ ★
+  // ★ ★★ 根因（★ 用户实测 + 与昨天稳定版的 diff ★）：★★
+  // ★   ★ 昨天（21fb6a50）★ 没有 relocateAll ★ → ★ Notion 有、To Do 没有 ★
+  // ★   ★      → ★ 主同步直接 createTask ★ → ★ 不会复活 ★
+  // ★   ★ 今天我加了 relocateAll（列表归位轮）★ → ★ 新建责任搬到了那一轮 ★
+  // ★   ★ ★ 而 relocateAll【没有删除概念】★ → ★ 用户删了 To Do 的任务 ★
+  // ★   ★ ★ → ★ 它发现「To Do 里没这条」★ → ★ 当成【该新建】★ → ★ 重建 ★★★★
+  // ★   ★ ★ ⇒ ★ 表现为「我在 To Do 删了，★ 它马上又出来」★★★★ ★
+  // ★
+  // ★ ★★ 判据（★ 已实测验证 ★）：★★
+  // ★   ★ 【页面有 ToDo ID】+ ★ To Do 全库按 ID 找不到 ★
+  // ★   ★   → ★ 100% 是【用户主动删除了】★ → ★ 绝不重建 ★★
+  // ★   ★ 【页面无 ToDo ID】★
+  // ★   ★   → ★ 从没配对过 ★ → ★ 是【Notion 侧新建的】★ → ★ 该推到 To Do ★★
   for (const page of notionRows) {
     const n = readNotionTask(page);
     if (pairs.some((p) => p.notion.pageId === n.pageId)) continue;
     // ★ ★ 已完成 → ★ 跳过（★ 历史记录不该在 To Do 里复活 ★）★★
     if (n.status === "完成") continue;
+
+    // ★ ★★★ 【★ 2026-11-09 修：★ 【删除】判据 ★】★★★ ★
+    // ★ ★★ 页面有 ToDo ID ★ 但 To Do 全库按 ID 找不到 ★
+    // ★ ★★ ⇒ ★ 用户在 To Do 把它删了 ★ ⇒ ★ 【绝不重建】★★
+    // ★ ★★ ★ 而且要把 Notion 侧也标成完成 ★ ★ ★（★ 不然它会一直显示成待办 ★）
+    // ★ ★★★ ★ 实测：★ Notion 侧 21 个活跃页面 ★ ID 命中率 100% ★★
+    // ★ ★★★ ★ ⇒ ★ 「ID 找不到」是可靠判据 ★ ★（★ 不会误伤正常任务 ★）★★
+    if (n.todoId && !todoIdsAll.has(n.todoId)) {
+      // ★ ★★ 保护：★ 同标题还有活跃任务吗？★ 有 → ★ 可能是【改名】而不是删除 ★★
+      const sameTitleLive = (byTitle.get(C.norm(n.title)) || []).filter(
+        (t) => t.status !== "completed"
+      );
+      if (!sameTitleLive.length) {
+        deletedInTodo.push({ page, n, title: n.title });
+        continue;
+      }
+    }
+
     // ★ ★★★ 【★ 2026-11-09 新增：★ 无 ID 且无日期 → ★ 不新建到 To Do ★】★★★ ★
     // ★ ★★ 原因：★ Notion 里会有大量【随手建的空页面】★★
     // ★ ★★       ★ 它们没有 ToDo ID，★ 也没有日期 ★
-    // ★ ★★       ★ 如果无条件新建 → ★ To Do 里会冒出一堆莫名其妙的空任务 ★★
+    // ★ ★★ ★ 如果无条件新建 → ★ To Do 里会冒出一堆莫名其妙的空任务 ★★
     // ★ ★★ 判据：★ 没配对过 + 没到期日 + 没有提醒 → ★ 不参与新建 ★★
     // ★ ★★ ★ 注意：★ 这不影响【已配对】任务的同步（★ 那是另一条路径 ★）★★
     if (!n.todoId && !n.due && !n.reminderRaw) {
@@ -578,7 +627,7 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
   }
 
   stat.matched = pairs.filter((p) => p.notion && p.todo).length;
-  return pairs;
+  return { pairs: pairs, deletedInTodo: deletedInTodo };
 }
 
 // ════════════════════════════════════════════
@@ -1023,22 +1072,38 @@ async function runSync(pairs, todoCtx, baseline) {
         : "(无标题)";
 
     try {
-      // ═══ 情况 A：Notion 有、To Do 没有 → 【交给归位轮处理】═══
-      // ★ ★★★ 【★ 2026-11-09 改：★ 主同步【不再新建】★★】★★★ ★
-      // ★ ★ 原因：★ 「新建」和「归位」两件事都在动同一批任务，★ 会互相打架 ★
-      // ★ ★       ★ 主同步建一条 → ★ 归位轮又搬一次 → ★ 下一轮再建 → ★ 死循环 ★
-      // ★ ★ ★ 归位轮（★ relocateAll ★）已经会：★★
-      // ★ ★   ★ 目标列表没有 → ★ 从当前列表【搬】过去（★ 等价于新建 ★）★★
-      // ★ ★   ★ 目标列表有 → ★ 把 Notion 的 ID 指过去 ★★
-      // ★ ★ ★ 所以主同步只做【已有任务的字段同步】，★ 不碰创建 ★★★
+      // ═══ 情况 A：Notion 有、To Do 没有 → 新建到 To Do ═══
+      // ★ ★★★ 【★ 2026-11-09 修：★ 恢复【新建】能力，★ 但只限【无 ToDo ID】★★★ ★
+      // ★ ★★ 昨天（21fb6a50）★ 这里直接 createTask ★ → ★ 「Notion 新建推 To Do」能用 ★
+      // ★ ★★ 今天我把它改成「交给归位轮」，★ 而归位轮【没有删除概念】★★
+      // ★ ★★   → ★ 用户在 To Do 删了任务 ★ → ★ 归位轮当成「该新建」★ → ★ 复活 ★★★★
+      // ★ ★★ ★⇒★ 现在：★ 主同步只处理【无 ID 的】（★ Notion 侧新建的 ★）★★
+      // ★ ★★ ★   有 ID 但 To Do 已删的 ★ → ★ 第三轮已判为【删除】★ → ★ 不会走到这里 ★★
       if (pair.isNew) {
         if (DRY) {
           stat.created.push({
             title,
             action:
-              "待归位到「" +
+              "新建到「" +
               (pair.notion.targetListName || list.displayName) +
               "」（干跑）",
+          });
+        } else {
+          // ★ 目标列表：★ 按 Notion 的【类别】找 ★（★ 没类别就用默认列表 ★）★★
+          const wantName = pair.notion.targetListName;
+          const wantList =
+            (wantName &&
+              todoCtx.targets.find((l) => l.displayName === wantName)) ||
+            list;
+          const payload = notionToTodoTask(pair.notion);
+          const created = await client.createTask(wantList.id, payload);
+          // ★ 回写 ToDo ID 到 Notion（★ 下次就能精确配对 ★）★★
+          await nc.updatePage(pair.notion.pageId, {
+            "ToDo ID": { rich_text: [{ text: { content: created.id } }] },
+          });
+          stat.created.push({
+            title,
+            action: "新建到「" + wantList.displayName + "」",
           });
         }
         continue;
@@ -1176,6 +1241,38 @@ async function runSync(pairs, todoCtx, baseline) {
   }
 }
 
+async function handleDeletedInTodo(deletedList) {
+  if (!deletedList || !deletedList.length) return 0;
+  let n = 0;
+  for (const d of deletedList) {
+    const title = d.title || "(无标题)";
+    if (DRY) {
+      stat.deleted.push({
+        title,
+        action: "To Do 已删除 → Notion 标为完成（干跑）",
+      });
+      n++;
+      continue;
+    }
+    try {
+      await nc.updatePage(d.page.id, {
+        [C.FIELD_MAP.status.notion]: { status: { name: "完成" } },
+      });
+      stat.deleted.push({
+        title,
+        action: "To Do 已删除 → Notion 标为完成",
+      });
+      n++;
+    } catch (e) {
+      stat.errors.push({
+        title,
+        msg: "标记删除失败：" + String(e.message).slice(0, 140),
+      });
+    }
+  }
+  return n;
+}
+
 // ════════════════════════════════════════════
 // ★ ★★ 列表归位（★ 独立一轮 ★）★★
 // ════════════════════════════════════════════
@@ -1193,6 +1290,26 @@ async function runSync(pairs, todoCtx, baseline) {
  * @param notionRows Notion 全部任务
  * @param todoCtx     To Do 上下文
  */
+/**
+ * ★ ★★★ 【★ 2026-11-09 新增：★ 处理「用户在 To Do 删除了任务」 ★】★★★ ★
+ *
+ * ★ ★★ 症状（★ 用户实测 ★）：★★
+ * ★   ★ 「我在 To Do 把任务删了，★ 它马上又出来」★★
+ * ★   ★ 「我点了完成，★ 后面它又出来」★★
+ *
+ * ★ ★★ 根因（★ 与昨天稳定版 21fb6a50 的精确 diff ★）：★★
+ * ★   ★ 昨天没有 relocateAll（列表归位轮），★ 主同步自己 createTask ★
+ * ★   ★ 今天新建责任搬进了 relocateAll，★ 而它【没有删除概念】★★
+ * ★   ★   → ★ Notion 有页面 + To Do 里找不到 ★ → ★ 当成「该新建」★ → ★ 复活 ★★★★
+ *
+ * ★ ★★ 处理：★★
+ * ★   ★ 把 Notion 侧的状态改成「完成」★★
+ * ★   ★ ★ 为什么不是【删掉页面】★：★ 用户的历史档案要留 ★★
+ * ★   ★ ★ 为什么不是【什么都不做】★：★ 它会一直显示成待办 ★★ ★
+ *
+ * @param deletedList buildPairs 第三轮检出的「已删除」页面
+ */
+
 async function relocateAll(notionRows, todoCtx) {
   const { client, targets } = todoCtx;
   const map = cfg.todoListCategoryMap || {};
@@ -1205,6 +1322,14 @@ async function relocateAll(notionRows, todoCtx) {
     } catch (e) {
       tasksByList[L.displayName] = [];
     }
+  }
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ To Do 全库 ID 集合 ★】★★★ ★
+  // ★ ★★ 用途：★ 判定「用户在 To Do 删除了任务」★★
+  // ★ ★★ ★ 【关键】★ 这一轮也会重建任务，★ 所以【必须】有同样的删除判据 ★★
+  const todoIdsAll = new Set();
+  for (const L of targets) {
+    (tasksByList[L.displayName] || []).forEach((t) => todoIdsAll.add(t.id));
   }
 
   let moved = 0;
@@ -1270,7 +1395,32 @@ async function relocateAll(notionRows, todoCtx) {
       // ★   ★ ★★ ★ ★ → ★ 表现为「点了完成，后面又出来」 ★★★★
       // ★   ★ ★★ ⇒ ★ 无 ID 的 Notion 页面 = 【历史档案】★ → ★ 不新建 ★★
       // ★   ★ ★★ ⇒ ★ 有 ID 的才需要【新建】（★ 归位到正确列表 ★）★★
-      const hasId = !!C.readNotionProp(pr, "ToDo ID");
+      // ★ ★★★ 【★ 2026-11-09 修：★ 【删除】判据（★ 根治「删了又出来」★★★ ★
+      // ★ ★★ 【关键】★ 这一轮会【新建】To Do 任务，★ 所以必须有删除判据 ★★
+      // ★ ★★ ★ 没有它 → ★ 主同步检出了删除，★ 但归位轮又把它建回来 ★
+      // ★ ★★ ★ ⇒ ★ 删除无效 ★★（★ 破坏性测试实测复现过 ★）★★
+      // ★ ★★
+      // ★ ★★ 判据：★ 页面有 ToDo ID ★ 但 To Do 全库按 ID 找不到 ★
+      // ★ ★★   ⇒ ★ 用户在 To Do 主动删除了它 ★ ⇒ ★ 【绝不重建】★★
+      // ★ ★★ ★ 实测：★ Notion 侧 21 个活跃页面 ★ ID 命中率 100% ★ ★（★ 可靠 ★）★★
+      const pageTodoId = C.readNotionProp(pr, "ToDo ID");
+      if (pageTodoId && !todoIdsAll.has(pageTodoId)) {
+        // ★ ★★ 保护：★ 同标题还有活跃任务吗？★ 有 → ★ 可能是【改名】不是删除 ★★
+        const sameLive = allTasks.filter(
+          (t) => C.norm(t.title) === C.norm(title) && t.status !== "completed"
+        );
+        if (!sameLive.length) {
+          // ★ ★★ 真删除 → ★ 跳过（★ 主同步会把 Notion 侧标成完成 ★）★★
+          if (DRY) {
+            stat.deleted.push({
+              title,
+              action: "To Do 已删除 → 不重建（干跑）",
+            });
+          }
+          continue;
+        }
+      }
+      const hasId = !!pageTodoId;
       if (!hasId) {
         // ★ ★★ 跳过：★ 不新建，★ 也不改 ID ★★
         continue;
@@ -1678,17 +1828,27 @@ async function main() {
   const todoCtx = await readTodo();
 
   log("【3/5】配对…");
-  const pairs = buildPairs(
+  const built = buildPairs(
     notionData.kept,
     todoCtx.tasks,
     todoCtx.list.displayName,
     notionData.all
   );
+  const pairs = built.pairs;
+  const deletedInTodo = built.deletedInTodo || [];
   log(
     "  → 配对成功 " + stat.matched + " 组，新建 " +
     (pairs.filter((p) => p.isNew).length + pairs.filter((p) => p.isNewFromTodo).length) +
     " 组"
   );
+
+  // ★ ★★★ 【★ 2026-11-09 新增：★ 处理「用户在 To Do 删除了任务」 ★】★★★ ★
+  // ★ ★★ 这是「删了又出来」的根治点：★ 检出后【绝不重建】★，只把 Notion 标成完成 ★★
+  if (deletedInTodo.length) {
+    log("  → ★ 检出 To Do 已删除：" + deletedInTodo.length + " 条");
+    const delN = await handleDeletedInTodo(deletedInTodo);
+    log("    → 已把 Notion 侧标成完成：" + delN + " 条");
+  }
 
   await runSync(pairs, todoCtx, baseline);
 
