@@ -503,19 +503,45 @@ function saveNewTasks(newNames) {
       dv: dv || null,
       genDay: g.day,
       genHm: g.hm,
-      // ★ ★★★ 【★ 2026-11-09 新增 ★】★★★ ★
-      // ★ 已被 To Do 同步接管的条目 → ★ 日期归同步管，★ 本脚本不碰 ★
+      // ★ ★★★★ 【★ 2026-11-10 重写 ★】★★★★ ★
+      // ★ ★★ 判据从「有没有 ToDo ID」改成「★ 提醒时刻归谁管 ★」★★★★ ★
+      // ★ ★★
+      // ★ ★★ 旧判据的问题（★ 2026-11-10 用户实测暴露 ★）：★★
+      // ★ ★★   只看「有没有 ToDo ID」→ ★ 同步先建了 To Do 任务 ★★★★ ★
+      // ★ ★★   ★ → ★ 本脚本就把这条跳过了 ★★★★ ★
+      // ★ ★★   ★ → ★ date-fix 实际【一个都修不了】★★ ★★★★
+      // ★ ★★   ★ → ★ 症状：★「Notion 自动生成的任务时间不对」★★★★ ★
+      // ★ ★★
+      // ★ ★★ 新判据（★ 按【主控权】划分，★ 职责不重叠 ★）：★★
+      // ★ ★★   ① 「日期」带时刻（★ 有提醒 ★）→ ★ ★【Notion 侧做的】★★
+      // ★ ★★      ★ 用户 2026-11-10 定案：★ 带提醒的任务只能从 Notion 做 ★★
+      // ★ ★★      ★ → ★ 日期归【date-fix】管 ★★ → ★ 本脚本要修 ★★★★
+      // ★ ★★   ② 「日期」纯日期（★ 没提醒 ★）→ ★ 可能是【To Do 侧管的重复任务】★★
+      // ★ ★★      ★ → ★ 已被 To Do 接管 → ★ 日期归同步管 ★★ → ★ 本脚本跳过 ★★★★
+      // ★ ★★   ③ 「日期」纯日期 + 没被接管 → ★ 本脚本修 ★★★★
+      // ★ ★★
+      // ★ ★★ ⇒ ★ 两边【各管各的】，★ 不会互相覆盖 ★★★★
+      hasTime: !!(dv && dv.start && String(dv.start).indexOf("T") >= 0),
       managedByTodo: isManagedByTodoSync(p),
     };
   });
+
+  // ★ ★★ 只有【纯日期 + 已接管】才算「日期归同步管」★★
+  for (const it of items) {
+    it.skipByTodo = it.managedByTodo && !it.hasTime;
+  }
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 统计并排除【To Do 同步已接管】的条目 ★】★★★ ★
   // ★ 原因：★ To Do 同步和本脚本改的是【同一个库的同一个「日期」字段】★★
   // ★        ★ 两边都改 → ★ 互相覆盖 → ★ 用户说的「受影响」★★
   // ★ 现在：★ 日期由 To Do 同步单方面负责，★ 本脚本只管【没被接管的】★★
-  const managedCount = items.filter((x) => x.managedByTodo).length;
+  const managedCount = items.filter((x) => x.skipByTodo).length;
+  const notionOwned = items.filter((x) => x.managedByTodo && x.hasTime).length;
   if (managedCount) {
-    console.log("  ★ 已由 To Do 同步接管的条目：" + managedCount + " 条（★ 本脚本跳过 ★）");
+    console.log("  ★ 日期归 To Do 同步管的条目：" + managedCount + " 条（★ 纯日期 + 已接管 ★ → ★ 本脚本跳过 ★）");
+  }
+  if (notionOwned) {
+    console.log("  ★ 日期归 Notion 管的条目：" + notionOwned + " 条（★ 带提醒时刻 ★ → ★ 本脚本负责修正 ★）");
   }
 
   // ── 批次识别 ──
@@ -600,12 +626,18 @@ function saveNewTasks(newNames) {
     if (EXCLUDED.indexOf(it.title) >= 0) { stats.排除++; continue; }
     if (BACKFILL && it.genDay !== BACKFILL) { stats.非批次++; continue; }
 
-    // ★ ★★★ 【★ 2026-11-09 新增：★ 跳过【To Do 同步已接管】的条目 ★】★★★ ★
-    // ★ 原因：★ To Do 同步和本脚本改【同一个库的同一个「日期」字段】★★
-    // ★        ★ 两边都改 → ★ 互相覆盖 → ★ 这就是用户说的「受影响」★★
-    // ★ 现在：★ 日期由 To Do 同步负责（★ 它更准，★ 粒度到天 ★），★★
-    // ★        ★ 本脚本只管【To Do 没接管的】（★ 如纯 Notion 模板条目 ★）★★
-    if (it.managedByTodo) { stats.同步接管++; continue; }
+    // ★ ★★★★ 【★ 2026-11-10 重写：★ 跳过条件改为【主控权】★】★★★★ ★
+    // ★ ★★
+    // ★ ★★ 旧逻辑（★ 只看「有没有 ToDo ID」★★）的问题：★★
+    // ★ ★★   同步一旦给这条建了 To Do 任务 → ★ 本脚本就跳过 ★★★★ ★
+    // ★ ★★   ★ → ★ 【带提醒的 Notion 侧重复任务】永远修不了 ★★★★ ★
+    // ★ ★★   ★ → ★ 症状：★「Notion 自动生成的任务时间不对」（★ 用户 2026-11-10 实报 ★）★★
+    // ★ ★★
+    // ★ ★★ 新逻辑（★ 按「谁的时刻归谁管」划分 ★）：★★
+    // ★ ★★   · 带时刻（★ 有提醒 ★）→ ★ Notion 侧做的主控 → ★ ★本脚本要修★★
+    // ★ ★★   · 纯日期 + 已接管 → ★ 日期归 To Do 同步管 → ★ 跳过 ★★★★
+    // ★ ★★ ★ 依据：★ 用户 2026-11-10 定案「带提醒的任务只能从 Notion 做」★★
+    if (it.skipByTodo) { stats.同步接管++; continue; }
 
     const target = computeTarget(it.dv, it.genDay);
     if (!target) { stats.已正确++; continue; }
