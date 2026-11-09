@@ -132,6 +132,13 @@ async function syncSubtasksToTodo(client, listId, taskId, subtasks, opts) {
   try {
     existing = await client.checklistItems(listId, taskId);
   } catch (e) {
+    // ★ ★★★★ 【★ 2026-11-10 修：★ 不再【静默失败】★★★★ ★
+    // ★ ★★ 原来：★ catch 掉直接 return ★★ → ★ 调用方完全不知道发生了什么 ★★★★
+    // ★ ★★ ★ 症状：★「子任务同步不了」但日志/报告【一片正常】★★★★ ★
+    // ★ ★★ ★ 真实原因（2026-11-10 查到）：★ listId 用错（★ 写死默认列表 ★）★★
+    // ★ ★★ ★   → Graph 报 400: Parent folder specified does not contain a Task ★★
+    // ★ ★★ ⇒ ★ 现在把错误【记下来】，★ 让报告里能看见 ★★★★
+    result.error = "读清单项失败：" + String(e.message || e).slice(0, 120);
     return result;
   }
 
@@ -152,6 +159,11 @@ async function syncSubtasksToTodo(client, listId, taskId, subtasks, opts) {
         result.added++;
       } catch (e) {
         result.skipped++;
+        // ★ ★★ 记下失败原因（★ 便于排查 ★）★★
+        result.errors = result.errors || [];
+        result.errors.push(
+          "新增「" + st.title + "」失败：" + String(e.message || e).slice(0, 80)
+        );
       }
       continue;
     }
