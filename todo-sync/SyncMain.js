@@ -2035,6 +2035,14 @@ async function syncAllSubtasks(notionRows, todoCtx, pairs) {
           stat.errors.push({ title: title + "（子任务）", msg: em });
         }
       }
+      // ★ ★★ 【★ 2026-11-10 新增：★ 顺序重建的提示 ★】★★ ★
+      if (r.rebuilt) {
+        stat.moved.push({
+          title,
+          action:
+            "子任务顺序与 Notion 不一致 → ★ 已重建（★ 删掉重写，★ 顺序对齐 ★）",
+        });
+      }
       if (r.added || r.updated || r.removed || r.backToNotion) {
         changed++;
         stat.subtasks.push({
