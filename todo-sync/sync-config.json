@@ -1,6 +1,6 @@
 {
   "notionDataSource": "collection://a1492bf9-b4d9-8346-a821-07d77eac236e",
-  "notionDbId": "a1492bf9-b4d9-8346-a821-07d77eac236e",
+  "notionDbId": "9cd92bf9-b4d9-83e8-95dc-8124b6077790",
   "notionStatusFilter": [
     "未开始",
     "进行中"
@@ -9,5 +9,17 @@
   "todoListId": "AQMkADAwATNiZmYAZC1iNmQ2LTM1NzYtMDACLTAwCgAuAAADbVmS0Kv-cU_txDJivXeCZgEAmnYZVzUSZ0WWsBmZfwzv3gAAAgESAAAA",
   "conflictStrategy": "newer",
   "baselineFile": "D:\\Obsidian\\同步状态\\ToDo基线.json",
-  "pullUnknownToDo": false
+  "pullUnknownToDo": false,
+  "notionCategoryDataSource": "collection://1be92bf9-b4d9-82ad-a4ed-073dfd1f8d9d",
+  "todoListCategoryMap": {
+    "任务": "工作任务",
+    "📥收集": "任务收集",
+    "❤备忘": "个人备忘",
+    "💵购物": "购物清单",
+    "📕学习": "学习内容",
+    "🎓习惯": "习惯养成"
+  },
+  "syncAllTodoLists": true,
+  "migrateToCorrectList": true,
+  "pullCategoryActive": true
 }
