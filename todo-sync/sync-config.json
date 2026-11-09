@@ -21,5 +21,6 @@
   },
   "syncAllTodoLists": true,
   "migrateToCorrectList": true,
-  "pullCategoryActive": true
+  "pullCategoryActive": true,
+  "subtaskReverseWrite": false
 }
