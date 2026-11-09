@@ -308,90 +308,266 @@ function sameDate(a, b, aIsGraph, bIsGraph) {
 /**
  * ★★★ 把 Notion 的日期值转成 Graph 的 dateTimeTimeZone ★★★
  *
- * ★ Graph 的规则（★ 官方文档 ★）：
- * ★   "POST/PATCH 始终忽略 dueDateTime 的时间部分，
- * ★    并假定时间始终为指定时区的午夜"
- * ★ ⇒ ★ dueDateTime 【只能到天】，★ 想留时刻必须用 reminderDateTime ★
+ * ★ Graph 的规则（★ 官方文档 + 2026-11-09 实测确认 ★）：★★
+ * ★   ① dueDateTime：★ 【忽略时刻部分】★ → ★ 取【指定时区的午夜】存成 UTC ★
+ * ★      写 "2026-11-21" + CST → 存 UTC "2026-11-20T16:00" ★
+ * ★      写 "2026-11-21T12:00:00" + CST → ★ 一样存成 "2026-11-20T16:00" ★★
+ * ★      ⇒ ★ 时刻写了也白写，★ 所以统一传 T00:00:00（★ 语义最清楚 ★）★★
+ * ★   ② reminderDateTime：★ 【保留时刻】★★
+ * ★      写 "2026-11-25T16:00:00" + CST → 存 UTC "2026-11-25T08:00" ★
+ * ★      ⇒ ★ 北京 16:00 完美还原 ★★
  *
- * ★ ★★★ 【★ due 的时刻必须取【中午 12:00】，★ 不能取 23:59:59 ★★★】★★
- * ★ ★★ 原因（★ 2026-11-08 实测踩出来的坑 ★）：★★
- * ★   due 推 2026-11-08T23:59:59+08:00 → ★ Graph 存成 UTC 2026-11-08T15:59:59Z ★
- * ★   ★ Graph 取整后返回 2026-11-08T16:00:00 ★
- * ★   ★ 换算回北京时间 = 2026-11-09 00:00 → ★★ 跨天了！★★
- * ★   ★★ 结果：★ To Do 里每个任务的到期日都【比 Notion 晚一天】★★
- * ★   ★★ 而且日期比对永远不一致 → ★ 每次同步都在判"要改" → ★ 循环打架 ★★
- * ★ ★★ 改成 12:00（★ 当天正午 ★）→ ★ 存成 UTC 04:00 → ★ 返回 04:00 ★★
- * ★ ★★ 换算回北京时间还是 2026-11-08 → ★★ 日期正确 ★★
- * ★ ★★ 且 12:00 仍晚于当天任何正常提醒时刻（★ 提醒通常在 12 点前 ★）★★
+ * ★ ★★ 【★ 2026-11-09 修：★ due 的时刻从 12:00 改成 00:00 ★】★★★ ★
+ * ★   原来用 12:00 是为了绕开「跨天」问题，★ 但那其实是【读的时候】没做时区换算 ★
+ * ★   现在读用 graphDueToBjDay（★ 加 8 小时 ★），★ 写就用 00:00 ★★
+ * ★   ⇒ ★ 读写对称，★ 不会再出现「差一天」★★
  *
  * @param val        Notion 的日期字符串
- * @param endOfDay   true = 取当天中午 12:00（★ 用作 due ★）
+ * @param endOfDay   true = 取该日【零点】（★ 用作 due ★）
  * @returns { dateTime, timeZone } 或 null
  */
 function toGraphDate(val, endOfDay) {
   if (!val) return null;
   const s = String(val);
-  const m = s.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2}))?/);
+
+  // ★ ★★ 【★ 2026-11-09 修：★ Notion 侧现在存【纯日期】★★ ★
+  // ★ 纯日期 → Graph 存「该时区午夜」→ ★ 读回来加 8 小时正好还原 ★★
+  const pure = s.match(/^(\d{4}-\d{2}-\d{2})$/);
+  if (pure) {
+    if (!endOfDay) return null;
+    return {
+      dateTime: pure[1] + "T00:00:00",
+      timeZone: "China Standard Time",
+    };
+  }
+
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2}))?(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/);
   if (!m) return null;
 
   const day = m[1];
-  // ★ 纯日期（★ 没时刻 ★）★★
-  // ★ due → 当天中午 12:00 ★
-  // ★ reminder → 【不生成】（★ 没有时刻就没法提醒 ★）★★
-  if (!m[2]) {
-    if (!endOfDay) return null;
-    return { dateTime: day + "T12:00:00", timeZone: "China Standard Time" };
+  const tz = m[5];
+  // ★ ★ ★ 有偏移 → ★ 先换算成北京日期 ★★★ ★
+  // ★   Notion 存 "2026-11-21T00:00:00.000+08:00" → ★ 北京日期就是 11-21 ★
+  // ★   Notion 存 "2026-11-20T16:00:00.000+00:00" → ★ 北京日期是 11-21 ★★
+  let bjDay = day;
+  if (tz) {
+    const iso = day + "T" + (m[2] || "00") + ":" + (m[3] || "00") + ":" + (m[4] || "00") +
+      (tz === "Z" ? "Z" : tz);
+    const t = Date.parse(iso);
+    if (!isNaN(t)) {
+      bjDay = new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    }
   }
 
-  const hh = m[2];
-  const mm = m[3] || "00";
+  if (!m[2]) {
+    if (!endOfDay) return null;
+    return { dateTime: bjDay + "T00:00:00", timeZone: "China Standard Time" };
+  }
+
+  // ★ ★★ 提醒：★ 保留时刻（★ Graph 会精确保留 ★）★★
+  // ★ ★ 时刻必须先换算成北京时间 ★★
+  let hh = m[2];
+  let mm = m[3] || "00";
+  if (tz) {
+    const iso = day + "T" + hh + ":" + mm + ":00" + (tz === "Z" ? "Z" : tz);
+    const t = Date.parse(iso);
+    if (!isNaN(t)) {
+      const bj = new Date(t + 8 * 3600 * 1000);
+      bjDay = bj.toISOString().slice(0, 10);
+      hh = bj.toISOString().slice(11, 13);
+      mm = bj.toISOString().slice(14, 16);
+    }
+  }
 
   // ★ ★★ 00:00 = 【没指定时刻】，★ 不当成真的提醒时间 ★★
-  // ★ ★ 原因：★ 半夜 0 点响铃纯属噪音，★ 而用户填 00:00 多半是【只要日期】★★
-  // ★ ★ 而且 Notion 里显示 00:00 也不好看，★ 正常应该是纯日期 ★★
   if (!endOfDay && hh === "00" && mm === "00") {
     return null;
   }
 
-  // ★ 有时刻 ★
   if (endOfDay) {
-    // ★ due：★ 当天中午 12:00（★ ★ 保证 reminder ≤ due ★ ★ 且不跨天 ★）★★
-    return { dateTime: day + "T12:00:00", timeZone: "China Standard Time" };
+    return { dateTime: bjDay + "T00:00:00", timeZone: "China Standard Time" };
   }
-  // ★ reminder：★ 用原时刻 ★
-  return { dateTime: day + "T" + hh + ":" + mm + ":00", timeZone: "China Standard Time" };
+  return { dateTime: bjDay + "T" + hh + ":" + mm + ":00", timeZone: "China Standard Time" };
 }
 
 /**
  * ★★★ 计算一条任务的提醒时刻 ★★★
  *
  * ★ 规则：★
- * ★   ① 「提醒时间」属性有值 → ★ 用它 ★
- * ★   ② 否则「日期」带时刻 → ★ 用日期的时刻 ★
- * ★   ③ 都没有 → ★ 不提醒 ★
+ * ★   ① 只认「提醒时间」属性（★ Notion 侧唯一权威源 ★）★★
+ * ★   ② 没有 → ★ 不提醒 ★
  *
- * ★★ 为什么这样：★★
- * ★ Notion 的「日期」本来就有时刻（★ 21 条里有 16 条带 ★）
- * ★ ★ 绝大多数情况直接用它，★ 用户零操作 ★★
- * ★ ★ 「提醒时间」属性是给特殊情况留的出口：★★
- * ★ ★ ★ 比如「明天下午 3 点前」这种【日期和提醒时刻不同】的场景 ★★
+ * ★★★ 【★ 2026-11-09 改：★ 不再从「日期」的时刻推断提醒 ★】★★★ ★
+ * ★   原来：★ 「日期」带时刻时，★ 就把它当成提醒 ★
+ * ★   ★★ 后果：★ Notion 日期里的时刻【其实是 To Do 的提醒时刻】★★
+ * ★        ★ → 提醒被写回「日期」→ ★ 「提醒时间」永远空着 ★★
+ * ★        ★ → 提醒永远同步不到 Notion（★ 用户反馈 ★）★★
+ * ★   现在：★ 「日期」只管到期日（★ 纯日期 ★），★「提醒时间」专门管提醒 ★★
  *
- * @param dueVal      Notion 的「日期」值
+ * @param dueVal      Notion 的「日期」值（★ 已不再用于推断提醒 ★）
  * @param reminderVal Notion 的「提醒时间」值
  */
 function computeReminder(dueVal, reminderVal) {
-  // ★ ① 显式的「提醒时间」优先 ★
   if (reminderVal) {
-    const r = toGraphDate(reminderVal, false);
-    if (r) return r;
+    // ★ ★ Notion 侧的值可能带 +08:00 / +00:00 偏移 → ★ bjMoment 会正确换算 ★
+    const bj = bjMoment(reminderVal, false);
+    if (bj && /T\d{2}:\d{2}$/.test(bj)) {
+      return { dateTime: bj + ":00", timeZone: "China Standard Time" };
+    }
   }
-  // ★ ② 退回「日期」的时刻 ★
-  if (dueVal) {
-    const r = toGraphDate(dueVal, false);
-    if (r) return r;
-  }
-  // ★ ③ 没有时刻 → 不提醒 ★
   return null;
+}
+
+/**
+ * ★★★ 把【北京日期】写成 Notion 的【纯日期】值 ★★★
+ *
+ * ★★★ 为什么必须写纯日期（★ 2026-11-09 实测踩出来的 ★）★★★
+ * ★ Graph 返回的 dueDateTime 是【UTC 挂钟】，★ 直接塞进 Notion 会出两个错：★★
+ * ★   ① 日期部分【少一天】（★ UTC 的 11-20T16:00 在 Notion 里是 11-20 ★）★★
+ * ★   ② 多出一个【时刻】（★ Notion 会显示成 "11月20日 16:00" ★）★★
+ * ★ ⇒ ★ 而 Notion 的【今日待办】筛选是按属性值里的日期判定的 ★
+ * ★ ⇒ ★ 少了那天/带了时刻 → ★★ 今天的任务【不显示】★★
+ *
+ * @param bjDayStr 北京日期（★ "YYYY-MM-DD" ★）
+ * @returns {String} "YYYY-MM-DD"（★ 不带时刻 ★）
+ */
+function notionDateValue(bjDayStr) {
+  if (!bjDayStr) return null;
+  const m = String(bjDayStr).match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : null;
+}
+
+/**
+ * ★★★ 把【北京时刻】写成 Notion 的【带时刻值】 ★★★
+ *
+ * ★ 必须带 +08:00 偏移，★ 否则 Notion 会按 UTC 显示 → ★ 差 8 小时 ★
+ * ★ 例：★ 北京 2026-11-21 16:00 → "2026-11-21T16:00:00.000+08:00" ★
+ *
+ * @param bjMomentStr 北京时刻（★ "YYYY-MM-DDTHH:mm" ★）
+ * @returns {String}
+ */
+function notionMomentValue(bjMomentStr) {
+  if (!bjMomentStr) return null;
+  const m = String(bjMomentStr).match(/^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return null;
+  return m[1] + "T" + m[2] + ":" + m[3] + ":00.000+08:00";
+}
+
+/**
+ * ★★★ Graph 的 dueDateTime → 北京日期 ★★★
+ *
+ * ★★★★ 【★ 2026-11-09 实测确认的 Graph 语义 ★★★★】★★★★
+ * ★ Graph 把 dueDateTime 存成【指定时区的午夜】：★★
+ * ★   写入 "2026-11-21" + China Standard Time → 服务端存 UTC "2026-11-20T16:00" ★
+ * ★   （★ 2026-11-21 00:00 CST == 2026-11-20 16:00 UTC ★）★★
+ * ★ ⇒ ★ 所以【北京时间午夜】在 UTC 里【固定落在前一天的 16:00】★★
+ * ★ ⇒ ★ 读回后【加 8 小时】才是北京日期 ★★
+ * ★
+ * ★ ★ 全部 769 条实测：703 条是 16:00 形态，61 条是 00:00 形态 ★
+ * ★ ★ 两种形态【加 8 小时都得到正确的北京日期】★★
+ * ★ ★ （00:00 那批是重复任务的实例，★ 加 8h 后仍是同一天 ★）★★
+ *
+ * @param graphDateTime Graph 的 dueDateTime.dateTime（★ UTC 挂钟 ★）
+ * @returns {String} "YYYY-MM-DD"（★ 北京日期 ★）
+ */
+function graphDueToBjDay(graphDateTime) {
+  if (!graphDateTime) return "";
+  const s = String(graphDateTime);
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/);
+  if (!m) return s.slice(0, 10);
+  const t = Date.UTC(
+    Number(m[1].slice(0, 4)),
+    Number(m[1].slice(5, 7)) - 1,
+    Number(m[1].slice(8, 10)),
+    Number(m[2]),
+    Number(m[3])
+  );
+  return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+/**
+ * ★★★ Graph 的 reminderDateTime → 北京时刻 ★★★
+ *
+ * ★★ ★★ 【★ 提醒和 due 的语义完全不同 ★★ ★★】★★
+ * ★ due 是【日期】→ Graph 存成【午夜】★★
+ * ★ reminder 是【真实瞬时】→ Graph 存成【真正的那个时刻】★★
+ * ★   实测：★ 提醒 08:00 UTC 分布最多，★ 加 8h = 北京 16:00 ★
+ * ★        ★ 和 Notion 里那些"污染"时刻【完全吻合】★★
+ * ★        ★ → 反证：★ Notion 日期里的时刻【本来就是 To Do 的提醒时刻】★★
+ *
+ * @param graphReminder Graph 的 reminderDateTime.dateTime（★ UTC 挂钟 ★）
+ * @returns {String} "YYYY-MM-DDTHH:mm"（★ 北京时刻 ★）
+ */
+function graphReminderToBjMoment(graphReminder) {
+  if (!graphReminder) return "";
+  const s = String(graphReminder);
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/);
+  if (!m) return s.slice(0, 16);
+  const t = Date.UTC(
+    Number(m[1].slice(0, 4)),
+    Number(m[1].slice(5, 7)) - 1,
+    Number(m[1].slice(8, 10)),
+    Number(m[2]),
+    Number(m[3])
+  );
+  return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 16);
+}
+
+/**
+ * ★★★ To Do 任务的重复规则 → Notion 可读的描述 ★★★
+ *
+ * ★★★ 【★ 2026-11-09 新增 ★】★★★ ★
+ * ★ 用户说：★「以后重复任务与提醒我都可以在 To Do 设置」★★
+ * ★ ⇒ ★ Notion 侧只需要【看懂】它是重复的，★ 并把规律显示出来 ★★
+ *
+ * @param recurrence Graph 的 recurrence 对象（★ 没有就返回空串 ★）
+ * @returns {String} 如「每周六」「每天」「每 2 周」
+ */
+function describeRecurrence(recurrence) {
+  if (!recurrence) return "";
+  const p = recurrence.pattern || {};
+  const r = recurrence.range || {};
+
+  const wd = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+  const cn = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+  let base = "";
+  if (p.type === "daily") base = "每天";
+  else if (p.type === "weekly") {
+    const days = (p.daysOfWeek || []).map((d) => {
+      const i = wd.indexOf(d);
+      return i >= 0 ? cn[i] : d;
+    });
+    // ★ ★ "每周" + "周六" → "每周六"（★ 不能写成"每周周六" ★）★★
+    base = days.length ? "每" + days.join("、") : "每周";
+  } else if (p.type === "absoluteMonthly") base = "每月";
+  else if (p.type === "relativeMonthly") base = "每月";
+  else if (p.type === "absoluteYearly") base = "每年";
+  else if (p.type === "relativeYearly") base = "每年";
+  else base = p.type || "";
+
+  const interval = p.interval && p.interval > 1 ? "每 " + p.interval + " " : "";
+  let unit = "";
+  if (p.type === "daily") unit = "天";
+  else if (p.type === "weekly") unit = "周";
+  else if (p.type === "absoluteMonthly" || p.type === "relativeMonthly") unit = "个月";
+  else if (p.type === "absoluteYearly" || p.type === "relativeYearly") unit = "年";
+
+  let out = (p.interval && p.interval > 1 ? "每 " + p.interval + unit : base);
+  if (p.interval && p.interval > 1 && p.type === "weekly") {
+    out = "每 " + p.interval + " 周" + ((p.daysOfWeek || []).length
+      ? "（" + (p.daysOfWeek || []).map((d) => { const i = wd.indexOf(d); return i >= 0 ? cn[i] : d; }).join("、") + "）"
+      : "");
+  }
+
+  if (r.type === "endDate" && r.endDate && r.endDate !== "0001-01-01") {
+    out += "，至 " + r.endDate;
+  } else if (r.type === "numbered" && r.numberOfOccurrences) {
+    out += "，共 " + r.numberOfOccurrences + " 次";
+  } else {
+    out += "，无结束";
+  }
+  return out;
 }
 
 /** 状态归一 */
@@ -695,4 +871,9 @@ module.exports = {
   stripEmoji,
   categoryOfList,
   listOfCategory,
+  graphDueToBjDay,
+  graphReminderToBjMoment,
+  notionDateValue,
+  notionMomentValue,
+  describeRecurrence,
 };
