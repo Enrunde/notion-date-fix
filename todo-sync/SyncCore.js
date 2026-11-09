@@ -186,6 +186,11 @@ function setBaseline(baseline, key, notionVal, todoVal, meta) {
     // ★ 记录时间戳，★ 给 "newer" 冲突策略用 ★
     nt: meta && meta.nT ? meta.nT : null,
     tt: meta && meta.tT ? meta.tT : null,
+    // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 记 Notion 页面 ID ★】★★★ ★
+    // ★ ★★ 用途：★ 检出「用户在 Notion 删了页面」→ ★ To Do 侧也要删 ★★★★
+    // ★ ★★ ★ 没有它 → ★ Notion 删了以后 ★ To Do 任务【删不掉】★★
+    // ★ ★★ ★ 而且它会被【第四轮拉回】重新拉回 Notion → ★ 「删了又出来」★★
+    pid: (meta && meta.pid) || (prev && prev.pid) || "",
     u: Date.now(),
   };
 }
@@ -974,6 +979,20 @@ function pruneBaseline(baseline, liveIds, now) {
     // ★ ★★ ★ 只清理【超过容忍期还没回来】的 → ★ 那才是真僵尸 ★★
     const lastSync = baseline[k].u || 0;
     if (now && now - lastSync < MISS_TOLERANCE_MS) continue;
+    // ★ ★★★★ 【★ 2026-11-09 晚 修：★ 别删【待确认删除】的条目 ★】★★★★ ★
+    // ★ ★★★ ★ 这是「删除同步一直不生效」的根因 ★★★★★★
+    // ★ ★★ 真相：★ prune 在【下一轮】buildPairs 之前跑 ★★★★
+    // ★ ★★ ★ 而删除判据要【连续多轮】都读不到 ★ → ★ 需要条目【留在基线里】★★
+    // ★ ★★ ★ 如果这里把它清了 ★ → ★ 下一轮 confirmDeleted 拿不到判据 ★★★★
+    // ★ ★★ ★ ★ → ★ 永远判不出删除 ★ → ★ 「删了没反应」★★★★ ★
+    // ★ ★★
+    // ★ ★★ 判据：★ 记了 Notion 页面 ID（★ pid ★）★ → ★ 说明它是【配对过的】★★
+    // ★ ★★ ★ 【留够时间】让删除判据生效 → ★ 到期后自然会被清掉 ★★★★
+    if (baseline[k].pid) {
+      const goneFor = now ? now - lastSync : 0;
+      // ★ ★ 超过 3 倍容忍期（15 分钟）还没处理掉 → ★ 那才是真僵尸 ★
+      if (goneFor < MISS_TOLERANCE_MS * 3) continue;
+    }
     delete baseline[k];
     n++;
   }
