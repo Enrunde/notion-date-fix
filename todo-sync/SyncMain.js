@@ -238,11 +238,12 @@ function readNotionTask(page) {
     lastEdited: page.last_edited_time || "",
   };
   // ★ ★★ 提醒 ★★ ★
-  // ★ ★★★ 【★ 2026-11-09 定稿：★ 只认「日期」里的时刻 ★】★★★ ★
-  // ★ ★★ Notion 原生格式：★ 一个 date 属性装下日期+时刻 ★
-  // ★ ★★ ★ 「提醒时间」属性不再维护（★ 非必要，★ 且是重复信息 ★）★★
-  out.reminderRaw = "";
-  out.reminder = C.computeReminder(out.due, "");
+  // ★ ★★★ 【★ 2026-11-09 定稿：★ 提醒在「提醒时间」属性里 ★】★★★ ★
+  // ★ ★★ Notion 原生：★「日期」= 任务日期(+任务时间)，★「提醒时间」= 独立的提醒 ★★
+  // ★ ★★ ★ To Do 的时刻【就是提醒时间】→ ★ 所以映射到「提醒时间」属性 ★★
+  out.reminderRaw = C.readNotionProp(p, C.FIELD_MAP.reminder.notion) || "";
+  // ★ ★★ 「日期」里的时刻是【任务时间】，★ 不是提醒 ★★
+  out.reminder = C.computeReminder("", out.reminderRaw);
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 类别 ★】★★★ ★
   // ★ ★ Notion 的「类别」是 relation，★ 存的是「分类」库的页面 ID ★★
@@ -520,10 +521,17 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
     let pulled = 0;
     for (const t of todoTasks) {
       if (usedTodo.has(t.id)) continue;
-      // ★ 必须是【非默认列表】★ → ★ 默认列表的历史任务不碰 ★
-      if (!t._list || t._list === mainName) continue;
       // ★ 必须是【活跃】的 ★ → ★ 已完成的历史不拉 ★
       if (t.status === "completed") continue;
+      // ★ ★★★ 【★ 2026-11-09 修：★ 默认列表也拉【有日期/提醒】的活跃任务 ★】★★★ ★
+      // ★ ★★ 原因：★ 用户在 To Do 默认列表【新建的任务】★ ★
+      // ★ ★★       ★ 之前完全不拉 → ★ Notion 里看不到 → ★ "提醒同步不过来" ★★
+      // ★ ★★ ★ 判据：★ 有到期日 或 有提醒 ★（★ 纯历史任务大多没这些 ★）★★
+      if (t._list && t._list === mainName) {
+        const hasDue = !!t.dueDateTime;
+        const hasRem = !!t.reminderDateTime;
+        if (!hasDue && !hasRem) continue;
+      }
       // ★ ★★★ 【★ 2026-11-09 修：★ Notion 已有【同名+同类】页面时不拉 ★】★★★ ★
       // ★ ★★ 原因：★ Notion 页面被归档后，★ 它的 To Do 任务就成了「孤儿」★★
       // ★ ★★       ★ 但 Notion 那边【其实还有一条活跃页面】管着同一个任务 ★★
@@ -608,15 +616,22 @@ function todoToNotionProps(t) {
   const bjReminder = t.reminderDateTime
     ? C.graphReminderToBjMoment(t.reminderDateTime.dateTime)
     : "";
+
+  // ★ ★★★ 「日期」= 纯日期（★ 任务时间在 To Do 侧不存在 ★）★★★ ★
+  // ★ ★★ Notion 的「日期」能带任务时间，★ 但 To Do 的任务【不能设具体时间】★★
+  // ★ ★★ ★ 它的那个时刻【就是提醒时间】★ → ★ 不能冒充任务时间 ★★
   if (bjDay) {
-    const val = C.notionDateWithMoment(bjDay, bjReminder);
+    const val = C.notionDateValue(bjDay);
     if (val) props[m.due.notion] = { date: { start: val } };
   }
 
-  // ★ ★★★ 不再写「提醒时间」属性 ★★★ ★
-  // ★ ★★ 原因：★ Notion 原生格式一个 date 属性就够了 ★★
-  // ★ ★★       ★ 时刻已经在「日期」里，★ Notion 自己画闹钟图标 ★★
-  // ★ ★★ ★ 再写一列就是【同一个信息显示两遍】→ ★ 画蛇添足 ★★
+  // ★ ★★★ 「提醒时间」= 提醒时刻 ★★★ ★
+  // ★ ★★ 这才是 To Do 那个时刻的正确去处 ★★
+  // ★ ★★ ★ Notion 会给带提醒的日期画闹钟图标（★ 原生行为 ★）★★
+  if (bjReminder) {
+    const val = C.notionMomentValue(bjReminder);
+    if (val) props[m.reminder.notion] = { date: { start: val } };
+  }
 
   props["ToDo ID"] = {
     rich_text: [{ text: { content: t.id } }],
@@ -652,48 +667,6 @@ function isRecurring(t) {
   return !!(t && t.recurrence);
 }
 
-/**
- * ★★ 合并日期与时刻 ★★
- *
- * ★★★★ 【★ 2026-11-09 重写 ★】★★★ ★
- * ★ 以前：★ 日期用 To Do 的，★ 时刻保留 Notion 原有的 ★
- * ★   ★★ 后果：★ Notion 日期里的那个时刻【其实是提醒时刻】★★
- * ★        ★ → 日期带时刻 → Notion 今日待办筛选失灵 ★★
- * ★        ★ → 而且提醒永远同步不到「提醒时间」属性 ★★
- *
- * ★★★★ 【★ 2026-11-09 再改（★ 实验推翻旧结论 ★）★★★★ ★
- * ★ ★★ 实测：★ Notion 的「今日待办」筛选对【带时刻】照样命中 ★★
- * ★   纯日期 / +08:00 / Z / 无偏移 —— ★ 四种格式全部命中 ✔★★
- * ★ ★★ 之前"带时刻就筛不出来"的判断【是错的】★★
- * ★ ★★ 真正让今天的任务不显示的，★ 是【日期值本身错了】（★ 少一天 ★）★★
- * ★
- * ★ ★★ 现在：★ 【日期和时刻一起显示】★★
- * ★   「日期」     = 日期 + 提醒时刻（★ 带 +08:00 ★）→ ★ 用户一眼看到几点 ★
- * ★   「提醒时间」 = 同一时刻 → ★ 独立可编辑，★ 且能反向推回 To Do ★
- * ★ ★★ 两个属性写【同一个时刻】，★ 保证一致 ★★
- *
- * @param newDay       To Do 的北京日期（★ "YYYY-MM-DD" ★）
- * @param notionDue    Notion 现有的「日期」值（★ 可能带时刻 ★）
- * @param bjReminder   合并后的提醒时刻（★ "YYYY-MM-DDTHH:mm" ★，★ 没有就空 ★）
- * @returns {String} Notion 的 date 属性值
- */
-function mergeDueWithTime(newDay, notionDue, bjReminder) {
-  if (!newDay) return null;
-  const day = String(newDay).slice(0, 10);
-
-  // ★ ★★ 优先用【合并后的提醒时刻】★★
-  // ★ ★★ 提醒和到期日同一天 → ★ 日期上带这个时刻 ★★
-  // ★ ★★ 提醒不在同一天（★ 例如提前一天提醒 ★）→ ★ 只写日期 ★★
-  const v = C.notionDateWithMoment(day, bjReminder);
-  if (v) return v;
-
-  // ★ ★★ 没有提醒时刻 → ★ 保留 Notion 原有的时刻（★ 用户手动填的 ★）★★
-  const m = String(notionDue || "").match(/[T ](\d{2}):(\d{2})/);
-  if (m && !(m[1] === "00" && m[2] === "00")) {
-    return day + "T" + m[1] + ":" + m[2] + ":00.000+08:00";
-  }
-  return day;
-}
 
 /**
  * ★★ 把提醒时刻写成 Notion「提醒时间」属性的值 ★★
@@ -714,6 +687,24 @@ function mergePair(pair, baseline) {
   const t = pair.todo;
   const key = t ? t.id : n.pageId;
   const base = C.getBaseline(baseline, key);
+
+  // ★★★★ 【★ 2026-11-09 修：★ 已完成的任务【不推送任何字段】★★★★ ★
+  // ★ ★★ 原因（★ 实测踩出来的 ★）：★★
+  // ★   ★ 已完成的任务在 To Do 侧【仍保留 reminderDateTime 字段】★★
+  // ★   ★ ★ 但 Graph 不再更新它的 lastModifiedDateTime ★
+  // ★   ★ ★ → ★ 合并逻辑每轮都判「改了」→ ★ 反复推送 ★★
+  // ★   ★ ★ ★ 而且推的是【已过期的时间点】，★ 毫无意义 ★★
+  // ★ ★★ ⇒ ★ 完成态的任务【只读不写】★★
+  const todoDone = !!(t && t.status === "completed");
+  if (todoDone) {
+    return {
+      actions: { push: null, pull: null, conflicts: [] },
+      pushPatch: {},
+      pullProps: {},
+      key,
+      final: {},
+    };
+  }
 
   const actions = { push: null, pull: null, conflicts: [] };
   // ★ ★★ 合并后的最终值（★ 写基线要用这个，★ 不是同步前的旧值 ★）★★
@@ -752,9 +743,8 @@ function mergePair(pair, baseline) {
       // ★   提醒【必须按【时刻】比】，★ 不能按天比（★ 15:00 和 16:00 是不同的提醒 ★）★★
       // ★   ★ 而且它要进基线，★ 否则每次同步都重判「要改」★★
       name: "reminder",
-      // ★ ★ Notion 侧：★ 只认「提醒时间」属性 ★★★
-      // ★ ★ 【★ 2026-11-09 修：★ 不再从「日期」的时刻推断 ★】★★
-      // ★ ★ n.reminder 由 computeReminder 算出，★ 而 computeReminder 现在只认「提醒时间」★★
+      // ★ ★ Notion 侧：★ 从「日期」里的时刻读（★ 原生格式 ★）★★
+      // ★ ★ 【★ 2026-11-09：★ 提醒时刻就存在「日期」里（★ Notion 原生 ★）★★
       nVal: n && n.reminder ? C.bjMoment(n.reminder.dateTime, false) : null,
       // ★ ★ To Do 侧：★ Graph 的 reminderDateTime 是【真实瞬时】★★
       // ★ ★ 【★ 2026-11-09 修：★ 改用专用函数 ★】★★
@@ -766,13 +756,8 @@ function mergePair(pair, baseline) {
       cmp: "reminder",
     },
   ];
-
   const pushPatch = {};
   const pullProps = {};
-  // ★ ★★ 「日期」要不要写（★ 等 reminder 合并完再统一写 ★）★★
-  let dueNeedsWrite = false;
-  // ★ ★★ 合并后的提醒时刻（★ 写「日期」时要用 ★）★★
-  let mergedReminder = "";
 
   for (const f of fields) {
     const b = base ? base.n && base.n[f.name] : null;
@@ -889,33 +874,25 @@ function mergePair(pair, baseline) {
       else if (f.name === "importance")
         pullProps[C.FIELD_MAP.importance.notion] = { select: { name: m.value } };
       else if (f.name === "due")
-        // ★ ★ 拉回 Notion：★ 写【Notion 原生格式】（★ 日期 + 提醒时刻 ★）★★
-        // ★ ★ ★★ 注意：★ 这里先不写，★ 等 reminder 字段合并完再统一写 ★★
-        // ★ ★ ★★ 因为日期上的时刻【就是提醒时刻】★★
-        // ★ ★ ★★ 而 reminder 的合并结果在后面的字段循环里才出来 ★★
-        dueNeedsWrite = true;
+        // ★ ★ 拉回 Notion：★ 写【纯日期】（★ 只管任务日期 ★）★★
+        pullProps[C.FIELD_MAP.due.notion] = {
+          date: { start: C.notionDateValue(m.value) },
+        };
       else if (f.name === "reminder")
-        // ★ ★ 拉回 Notion：★ 记下提醒时刻，★ 统一写进「日期」★★
-        // ★ ★ ★★ Notion 原生格式：★ 一个 date 属性装下日期+时刻 ★★
+        // ★ ★ 拉回 Notion：★ 写进【「提醒时间」属性】★★
+        // ★ ★ ★★ 这才是 To Do 那个时刻的正确去处 ★★
+        // ★ ★ ★★ Notion 原生：★ 提醒时间可以早于任务时间 / 提前一天 ★★
         {
           const bj = String(m.value || "");
           const hasTime = /T\d{2}:\d{2}/.test(bj);
           if (hasTime) {
-            // ★ ★★ 记住这个时刻，★ 后面写「日期」时要用 ★★
-            mergedReminder = bj;
+            const remProp = notionReminderProp(bj);
+            if (remProp) pullProps[C.FIELD_MAP.reminder.notion] = remProp;
+          } else {
+            // ★ ★★ 提醒被清空 → ★ 也清掉 Notion 上的提醒 ★★
+            pullProps[C.FIELD_MAP.reminder.notion] = { date: null };
           }
         }
-    }
-  }
-
-  // ★ ★★★ 【★ 2026-11-09 新增：★ 统一写「日期」（★ 带时刻 ★）★★★ ★
-  // ★ 「日期」上的时刻 = 提醒时刻（★ 两者一致 ★）★★
-  // ★ ⇒ ★ 用户在表格里看到"11月9日 16:00"，★ 一眼就知道几点要做 ★★
-  // ★ ★★ 提醒不在到期日当天时（★ 例如提前一天提醒 ★）→ ★ 只写日期 ★★
-  if (dueNeedsWrite) {
-    const val = mergeDueWithTime(final.due, pair.notion.due, mergedReminder);
-    if (val) {
-      pullProps[C.FIELD_MAP.due.notion] = { date: { start: val } };
     }
   }
 
@@ -1080,13 +1057,12 @@ async function runSync(pairs, todoCtx, baseline) {
           title: m.pullProps.title ? title : pair.notion.title,
           status: pair.notion.status,
           importance: pair.notion.importance,
-          // ★ ★★★ 【★ 2026-11-09 定稿：★ Notion 原生格式 ★】★★★ ★
-          // ★ ★★ 「日期」= 任务日期（★ 纯日期，★ 按天比 ★）★★
+          // ★ ★★★ 「日期」= 任务日期（★ 纯日期，★ 按天比 ★）★★
           // ★ ★★ ★ 基线口径必须和比较口径【完全一致】，★ 否则每轮都判「改了」★★
           due: C.normDate(C.bjDay(pair.notion.due, false)),
-          // ★ ★★★ 提醒时刻 = 「日期」里带的那个时刻 ★★★ ★
-          // ★ ★★ Notion 原生格式：★ 一个 date 属性装下日期+时刻 ★★
-          // ★ ★★★ 【★ 2026-11-09 修：★ 口径必须和 nVal【完全一致】★★★ ★
+          // ★ ★★★ 提醒时刻 = 「提醒时间」属性里的值 ★★★ ★
+          // ★ ★★ Notion 原生：★「日期」= 任务日期(+任务时间)，★「提醒时间」= 独立的提醒 ★★
+          // ★ ★★★ 【★ 口径必须和 nVal【完全一致】★★★ ★
           // ★ ★★ nVal = C.bjMoment(n.reminder.dateTime, false) ★
           // ★ ★★ ★ 用 normDate 会给纯日期补 "T00:00:00+08:00" ★
           // ★ ★★ ★ 而 bjMoment 对纯日期只返回 "2026-11-21" ★
