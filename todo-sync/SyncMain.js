@@ -404,6 +404,10 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
   // ★ ★★ ★ 没有它 → ★ Notion 删了 → ★ To Do 任务还在 → ★ 【被第四轮拉回】★★
   // ★ ★★ ★ ★ → ★ Notion 里又出现一个同名页面 → ★ 「删了又出来」★★★ ★
   const deletedInNotion = [];
+  // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 「待删」名单 ★】★★★ ★
+  // ★ ★★ 用途：★ Notion 页面没了 ★ → ★ 先【拦下拉回】★★
+  // ★ ★★ ★ 等 5 分钟确认后 ★ → ★ 才真正删 To Do 任务 ★★★★
+  const pendingDeletedInNotion = [];
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 「用户在 To Do 删除了」的页面清单 ★】★★★ ★
   // ★ ★★ 用途：★ 第三轮检出 → ★ 交给主同步把 Notion 侧标成完成 ★★
@@ -625,7 +629,16 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
                C.norm(g.title)
       );
       if (sameTitleLive.length) continue;
-      // ★ ③ 连续多轮确认 ★
+      // ★ ★★★★ 【★ 2026-11-09 晚 修：★ 先【拦下拉回】，★ 再等确认 ★】★★★★ ★
+      // ★ ★★★★ ★ 这是「删了又出来」的最后一道闸 ★★★★ ★
+      // ★ ★★ Notion 页面没了 ★ → ★ 这个 To Do 任务【绝不能被拉回新建】★★
+      // ★ ★★ ★ ★ 不然：★ 拉回 → ★ 新页面 → ★ 新 pid → ★ 判据失效 → ★ 永远删不掉 ★★★★
+      // ★ ★★ ★ ★ → ★ 用户看到的：★「删了又出来」★★★★ ★
+      // ★ ★★
+      // ★ ★★ ⇒ ★ 立即加入【待删名单】（★ 用于阻止拉回 ★）★★
+      // ★ ★★ ★ 但【真正删除】仍要等 5 分钟确认（★ 防 Notion 漏返 ★）★★
+      pendingDeletedInNotion.push(g);
+      // ★ ③ 连续多轮确认 → ★ 才真正执行删除 ★
       if (!C.confirmDeleted(baseline, g.key, Date.now())) continue;
       deletedInNotion.push(g);
     }
@@ -744,7 +757,7 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
     // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 「Notion 侧已删除」的 To Do 任务 ★】★★★ ★
     // ★ ★★ 这些任务【绝不能被拉回 Notion】→ ★ 否则「删了又出来」★★★ ★
     const deletedInNotionIds = new Set(
-      (deletedInNotion || []).map((x) => x.key)
+      (pendingDeletedInNotion || deletedInNotion || []).map((x) => x.key)
     );
     for (const t of todoTasks) {
       if (usedTodo.has(t.id)) continue;
@@ -807,6 +820,7 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
     pairs: pairs,
     deletedInTodo: deletedInTodo,
     deletedInNotion: deletedInNotion,
+    pendingDeletedInNotion: pendingDeletedInNotion,
   };
 }
 
@@ -1322,6 +1336,39 @@ async function runSync(pairs, todoCtx, baseline) {
             title,
             action: "新建到「" + wantList.displayName + "」",
           });
+          // ★ ★★★★ 【★ 2026-11-09 晚 新增：★ 新建后【写基线】★★★★ ★
+          // ★ ★★ 同上：★ 不写基线 → ★ 删除判据不认它 → ★ 删了没反应 ★★★★
+          C.setBaseline(
+            baseline,
+            created.id,
+            {
+              title: title,
+              status: pair.notion.status || "未开始",
+              importance: pair.notion.importance || "",
+              due: C.normDate(C.bjDay(pair.notion.due, false)),
+              reminder: pair.notion.reminder
+                ? C.bjMoment(pair.notion.reminder.dateTime, false)
+                : "",
+            },
+            {
+              title: title,
+              status: payload.status || "notStarted",
+              importance: payload.importance || "",
+              due: C.normDate(
+                payload.dueDateTime ? payload.dueDateTime.dateTime : ""
+              ),
+              reminder: C.normDate(
+                payload.reminderDateTime
+                  ? payload.reminderDateTime.dateTime
+                  : ""
+              ),
+            },
+            {
+              nT: Date.parse(pair.notion.lastEdited || 0),
+              tT: 0,
+              pid: pair.notion.pageId || "",
+            }
+          );
         }
         continue;
       }
@@ -1335,6 +1382,47 @@ async function runSync(pairs, todoCtx, baseline) {
             filterProps(props)
           );
           stat.created.push({ title, action: "从 To Do 拉回 Notion" });
+          // ★ ★★★★ 【★ 2026-11-09 晚 新增：★ 新建后【写基线】★★★★ ★
+          // ★ ★★★★ ★ 这是「删除同步不生效」的一个根因 ★★★★ ★
+          // ★ ★★ 不写基线 → ★ 这条永远「没配对过」→ ★ 删除判据不认它 ★★★★
+          // ★ ★★ ★ → ★ 用户删了它 → ★ Notion 侧【没反应】★★★★ ★
+          // ★ ★★ ★ ⇒ ★ 新建成功就必须写基线 ★★★★
+          C.setBaseline(
+            baseline,
+            pair.todo.id,
+            {
+              title: pair.todo.title,
+              status: C.FIELD_MAP.status.mapBack[pair.todo.status] || "未开始",
+              importance:
+                C.FIELD_MAP.importance.mapBack[pair.todo.importance] || "",
+              due: C.normDate(
+                pair.todo.dueDateTime ? pair.todo.dueDateTime.dateTime : ""
+              ),
+              reminder: C.normDate(
+                pair.todo.reminderDateTime
+                  ? pair.todo.reminderDateTime.dateTime
+                  : ""
+              ),
+            },
+            {
+              title: pair.todo.title,
+              status: pair.todo.status,
+              importance: pair.todo.importance,
+              due: C.normDate(
+                pair.todo.dueDateTime ? pair.todo.dueDateTime.dateTime : ""
+              ),
+              reminder: C.normDate(
+                pair.todo.reminderDateTime
+                  ? pair.todo.reminderDateTime.dateTime
+                  : ""
+              ),
+            },
+            {
+              nT: 0,
+              tT: Date.parse(pair.todo.lastModifiedDateTime || 0),
+              pid: created.id || "",
+            }
+          );
         } else {
           stat.created.push({ title, action: "从 To Do 拉回（干跑）" });
         }
@@ -2098,6 +2186,10 @@ async function main() {
 
   // ═══ 读基线（★ 优先从 Notion 读，★ 保证本地/云端一致 ★）═══
   const baseline = await loadBaselineSmart();
+
+  // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 读 Notion 库属性清单 ★】★★★ ★
+  // ★ ★★ 目的：★ 库里没有的属性【绝不写】→ ★ 不会 400 → ★ 链条不会断 ★★★★
+  await loadNotionPropNames();
 
   // ★ ★★ 读类别库（★ 必须在 readNotion 之前，★ 因为 readNotionTask 要用 ★）★★
   catCache = await loadCategories();
