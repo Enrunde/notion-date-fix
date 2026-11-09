@@ -328,7 +328,7 @@ async function readTodo() {
 // ════════════════════════════════════════════
 // ★ 三、配对（★ 靠 ToDo ID 字段，★ 不用标题 ★）★
 // ════════════════════════════════════════════
-function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
+function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline) {
   const byTodoId = new Map();
   for (const t of todoTasks) byTodoId.set(t.id, t);
 
@@ -520,15 +520,41 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows) {
     // ★ ★★ ★ 而且要把 Notion 侧也标成完成 ★ ★ ★（★ 不然它会一直显示成待办 ★）
     // ★ ★★★ ★ 实测：★ Notion 侧 21 个活跃页面 ★ ID 命中率 100% ★★
     // ★ ★★★ ★ ⇒ ★ 「ID 找不到」是可靠判据 ★ ★（★ 不会误伤正常任务 ★）★★
+    // ★ ★★★ 【★ 2026-11-09 晚 修：★ 【删除】判据必须【三重确认】★★★ ★
+    // ★ ★★ 上一版只有【ID 找不到】一个条件，★ 结果误伤了「冥想」★★
+    // ★ ★★ ★ 原因：★ Graph 的列表 API【会偶发返回不全】★★
+    // ★ ★★ ★   （★ 实测：重复任务会整条从列表里消失 ★）★★
+    // ★ ★★ ★   → ★ 某一轮读不到 → ★ 误判成「用户删除了」★ → ★ 把正常的任务标成完成 ★★★★
+    // ★ ★★
+    // ★ ★★ 现在的三重确认（★ 三个都满足才判删除 ★）：★★
+    // ★   ① Notion 页面【有 ToDo ID】+ ★ To Do 全库按 ID 找不到 ★
+    // ★   ② 同标题在 To Do 全库【也没有活跃任务】（★ 防 Graph 漏返 ★ + 防改名 ★）★★
+    // ★   ③ 【基线里确实有这条】（★ 从没配对过的页面不该被判删除 ★）★★
+    // ★ ★★ ★⇒ ★ 任一条件不满足 → ★ 一律当作【正常任务】★ → ★ 绝不误伤 ★★★★
     if (n.todoId && !todoIdsAll.has(n.todoId)) {
-      // ★ ★★ 保护：★ 同标题还有活跃任务吗？★ 有 → ★ 可能是【改名】而不是删除 ★★
+      // ★ ② 同标题还有活跃任务吗？★ 有 → ★ 不是删除 ★★
       const sameTitleLive = (byTitle.get(C.norm(n.title)) || []).filter(
         (t) => t.status !== "completed"
       );
-      if (!sameTitleLive.length) {
-        deletedInTodo.push({ page, n, title: n.title });
+      if (sameTitleLive.length) {
+        // ★ 同名还在 ★ → ★ 可能是【改名】或【Graph 漏返】★ → ★ 【绝不判删除】★★
         continue;
       }
+      // ★ ③ 基线里有这条吗？★ 没有 → ★ 从没配对过 → ★ 不是删除 ★★
+      const baseEntry = baseline ? C.getBaseline(baseline, n.todoId) : null;
+      if (!baseEntry) {
+        // ★ ★★ 基线里没有 ★★ → ★ 从没成功同步过 ★★ → ★ 【保守：不当成删除】★★
+        continue;
+      }
+      // ★ ★★★★ ④ 【连续多轮】确认（★ 根治 Graph 偶发漏返 ★）★★★★ ★
+      // ★ ★★ 第一次发现读不到 → ★ 只记录时间，★ 【不动作】★★
+      // ★ ★★ 连续 5 分钟以上还读不到 → ★ 才判真删除 ★★
+      if (!C.confirmDeleted(baseline, n.todoId, Date.now())) {
+        continue;
+      }
+      // ★ ★★ 四重确认通过 → ★ 确实是用户删除了 ★★
+      deletedInTodo.push({ page, n, title: n.title });
+      continue;
     }
 
     // ★ ★★★ 【★ 2026-11-09 新增：★ 无 ID 且无日期 → ★ 不新建到 To Do ★】★★★ ★
@@ -1310,7 +1336,7 @@ async function handleDeletedInTodo(deletedList) {
  * @param deletedList buildPairs 第三轮检出的「已删除」页面
  */
 
-async function relocateAll(notionRows, todoCtx) {
+async function relocateAll(notionRows, todoCtx, baseline) {
   const { client, targets } = todoCtx;
   const map = cfg.todoListCategoryMap || {};
 
@@ -1405,12 +1431,27 @@ async function relocateAll(notionRows, todoCtx) {
       // ★ ★★ ★ 实测：★ Notion 侧 21 个活跃页面 ★ ID 命中率 100% ★ ★（★ 可靠 ★）★★
       const pageTodoId = C.readNotionProp(pr, "ToDo ID");
       if (pageTodoId && !todoIdsAll.has(pageTodoId)) {
-        // ★ ★★ 保护：★ 同标题还有活跃任务吗？★ 有 → ★ 可能是【改名】不是删除 ★★
+        // ★ ★★ 保护 1：★ 同标题还有活跃任务吗？★ 有 → ★ 不是删除 ★★
         const sameLive = allTasks.filter(
           (t) => C.norm(t.title) === C.norm(title) && t.status !== "completed"
         );
-        if (!sameLive.length) {
-          // ★ ★★ 真删除 → ★ 跳过（★ 主同步会把 Notion 侧标成完成 ★）★★
+        if (sameLive.length) {
+          // ★ ★★ 保护 2：★ 基线里有这条吗？★ 没有 → ★ 从没配对过 → ★ 不是删除 ★★
+          const bEntry = baseline ? C.getBaseline(baseline, pageTodoId) : null;
+          if (!bEntry) continue;   // ★ 保守：★ 不判删除 ★★
+        } else {
+          // ★ ★★ 保护 3：★ 基线里有这条吗？★ 没有 → ★ 从没配对过 → ★ 不是删除 ★★
+          const bEntry2 = baseline ? C.getBaseline(baseline, pageTodoId) : null;
+          if (!bEntry2) {
+            // ★ ★★ 保守：★ 基线里没有 → ★ 【绝不判删除】★★
+            // ★ ★★ ★ ★ 这是「冥想」被误标的原因：★ Graph 偶发漏返 ★★★★
+            continue;
+          }
+          // ★ ★★★★ 保护 4：★ 【连续多轮】确认 ★★★★ ★
+          if (!C.confirmDeleted(baseline, pageTodoId, Date.now())) {
+            continue;
+          }
+          // ★ ★★ 四重确认通过 → ★ 真删除 → ★ 跳过重建 ★★
           if (DRY) {
             stat.deleted.push({
               title,
@@ -1832,7 +1873,8 @@ async function main() {
     notionData.kept,
     todoCtx.tasks,
     todoCtx.list.displayName,
-    notionData.all
+    notionData.all,
+    baseline
   );
   const pairs = built.pairs;
   const deletedInTodo = built.deletedInTodo || [];
@@ -1852,13 +1894,25 @@ async function main() {
 
   await runSync(pairs, todoCtx, baseline);
 
+  // ★ ★★★ 【★ 2026-11-09 晚新增：★ 清理基线里的僵尸条目 ★】★★★ ★
+  // ★ ★★ 僵尸 = ★ 已删除任务的残留记录 ★★
+  // ★ ★★ 危害：★ 它们让基线越来越脏，★ 且可能干扰同名任务的配对 ★★
+  {
+    const liveIds = new Set();
+    for (const t of todoCtx.tasks) liveIds.add(t.id);
+    const pruned = C.pruneBaseline(baseline, liveIds, Date.now());
+    if (pruned > 0) {
+      log("  → 清理基线僵尸条目：" + pruned + " 条");
+    }
+  }
+
   // ★ ★★ 列表归位（★ 独立一轮，★ 类别 ↔ 列表 联动 ★）★★
   // ★ ★ 放在主同步【之后】★★
   // ★ ★ 原因：★ 归位会改 To Do 的任务 ID，★ 主同步的配对基于旧 ID ★★
   // ★ ★ ★ 先做完字段同步，★ 再统一归位，★ 避免来回打架 ★★★
   if (!ONLY_PULL && !ONLY_PUSH && cfg.migrateToCorrectList) {
     log("【3.4/5】列表归位…");
-    await relocateAll(notionData.all, todoCtx);
+    await relocateAll(notionData.all, todoCtx, baseline);
   }
 
   // ★ ★★ 子任务同步（★ 独立一轮，★ 扫全部任务 ★）★★
