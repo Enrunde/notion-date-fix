@@ -683,17 +683,20 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
     // ★   ③ 【基线里确实有这条】（★ 从没配对过的页面不该被判删除 ★）★★
     // ★ ★★ ★⇒ ★ 任一条件不满足 → ★ 一律当作【正常任务】★ → ★ 绝不误伤 ★★★★
     if (n.todoId && !todoIdsAll.has(n.todoId)) {
+      log("  → ◇ 候选（★ Notion 有 ID ★ To Do 找不到 ★）：" + n.title);
       // ★ ② 同标题还有活跃任务吗？★ 有 → ★ 不是删除 ★★
       const sameTitleLive = (byTitle.get(C.norm(n.title)) || []).filter(
         (t) => t.status !== "completed"
       );
       if (sameTitleLive.length) {
+        log("    → 拦下：★ To Do 里有同名活跃任务 " + sameTitleLive.length + " 条 ★");
         // ★ 同名还在 ★ → ★ 可能是【改名】或【Graph 漏返】★ → ★ 【绝不判删除】★★
         continue;
       }
       // ★ ③ 基线里有这条吗？★ 没有 → ★ 从没配对过 → ★ 不是删除 ★★
       const baseEntry = baseline ? C.getBaseline(baseline, n.todoId) : null;
       if (!baseEntry) {
+        log("    → 拦下：★ 基线里没有这条（★ 从没配对过 ★）★");
         // ★ ★★ 基线里没有 ★★ → ★ 从没成功同步过 ★★ → ★ 【保守：不当成删除】★★
         continue;
       }
@@ -701,9 +704,13 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
       // ★ ★★ 第一次发现读不到 → ★ 只记录时间，★ 【不动作】★★
       // ★ ★★ 连续 5 分钟以上还读不到 → ★ 才判真删除 ★★
       if (!C.confirmDeleted(baseline, n.todoId, Date.now())) {
+        const e0 = C.getBaseline(baseline, n.todoId);
+        log("  → ★ 疑似删除但未满 5 分钟：" + n.title +
+          "（★ 基线 u 距今 " + Math.round((Date.now() - ((e0 && e0.u) || 0)) / 1000) + " 秒 ★）");
         continue;
       }
       // ★ ★★ 四重确认通过 → ★ 确实是用户删除了 ★★
+      log("  → ★ 判为【To Do 已删除】：" + n.title);
       deletedInTodo.push({ page, n, title: n.title });
       continue;
     }
