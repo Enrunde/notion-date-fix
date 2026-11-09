@@ -238,12 +238,11 @@ function readNotionTask(page) {
     lastEdited: page.last_edited_time || "",
   };
   // ★ ★★ 提醒 ★★ ★
-  // ★ 「提醒时间」属性优先，★ 没有就退回「日期」的时刻 ★
-  out.reminderRaw = C.readNotionProp(p, C.FIELD_MAP.reminder.notion) || "";
-  out.reminder = C.computeReminder(out.due, out.reminderRaw);
-  // ★ ★★★ 【★ 2026-11-09 新增：★ 重复规则（★ 只读镜像 ★）★★★ ★
-  // ★ 规则的真源在 To Do，★ Notion 侧只用来显示 ★
-  out.recurrenceText = C.readNotionProp(p, "重复规则") || "";
+  // ★ ★★★ 【★ 2026-11-09 定稿：★ 只认「日期」里的时刻 ★】★★★ ★
+  // ★ ★★ Notion 原生格式：★ 一个 date 属性装下日期+时刻 ★
+  // ★ ★★ ★ 「提醒时间」属性不再维护（★ 非必要，★ 且是重复信息 ★）★★
+  out.reminderRaw = "";
+  out.reminder = C.computeReminder(out.due, "");
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 类别 ★】★★★ ★
   // ★ ★ Notion 的「类别」是 relation，★ 存的是「分类」库的页面 ID ★★
@@ -312,9 +311,6 @@ async function readTodo() {
     }
     ts.forEach((t) => {
       t._list = l.displayName;
-      // ★ ★★ 【★ 2026-11-09 新增：★ 把重复规则翻译成人话 ★】★★
-      // ★ 用途：★ 写到 Notion 的「重复规则」属性，★ 让用户一眼看出这是重复任务 ★
-      t._recurrenceText = C.describeRecurrence(t.recurrence);
     });
     tasks.push(...ts);
     log("  → 列表「" + l.displayName + "」：" + ts.length + " 条");
@@ -626,13 +622,6 @@ function todoToNotionProps(t) {
     rich_text: [{ text: { content: t.id } }],
   };
 
-  // ★ ★★★ 【★ 2026-11-09 新增：★ 重复规则 ★】★★★ ★
-  // ★ 用户说重复任务以后都在 To Do 设置 → ★ Notion 侧标出来，★ 一眼可辨 ★
-  if (t._recurrenceText) {
-    props["重复规则"] = {
-      rich_text: [{ text: { content: t._recurrenceText } }],
-    };
-  }
 
   // ★ ★★★ 【★ 2026-11-09 新增：★ 写入「类别」relation ★】★★★ ★
   // ★ ★ To Do 任务在哪个列表 → ★ 就属于哪个类别 ★★
@@ -930,20 +919,6 @@ function mergePair(pair, baseline) {
     }
   }
 
-  // ★ ★★★ 【★ 2026-11-09 新增：★ 同步「重复规则」★★ ★★★
-  // ★ 重复规则是【只读镜像】：★ 规则只存在于 To Do，★ Notion 侧只展示 ★
-  // ★ ⇒ ★ 只拉不推，★ 也不参与三方合并（★ 没有冲突可裁决 ★）★★
-  if (t && t._recurrenceText) {
-    const cur = n && n.recurrenceText ? n.recurrenceText : "";
-    if (cur !== t._recurrenceText) {
-      pullProps["重复规则"] = {
-        rich_text: [{ text: { content: t._recurrenceText } }],
-      };
-    }
-  } else if (n && n.recurrenceText) {
-    // ★ To Do 侧不再是重复任务了 → ★ 清掉 Notion 上的标记 ★
-    pullProps["重复规则"] = { rich_text: [{ text: { content: "" } }] };
-  }
 
   // ★ ★★ 提醒已在上面的【reminder 字段】里统一处理 ★★
   // ★ ★★ （★ 2026-11-08 修：★ 原来这里有一段独立逻辑，★ 用 bjDay 按【天】比提醒 ★★
@@ -1111,9 +1086,16 @@ async function runSync(pairs, todoCtx, baseline) {
           due: C.normDate(C.bjDay(pair.notion.due, false)),
           // ★ ★★★ 提醒时刻 = 「日期」里带的那个时刻 ★★★ ★
           // ★ ★★ Notion 原生格式：★ 一个 date 属性装下日期+时刻 ★★
-          // ★ ★★ ★ 所以基线里记【「日期」的完整值】★★
-          // ★ ★★ ★ ★ 不记 → ★ hasBase=false → ★ 每轮都判「提醒要推」★★
-          reminder: C.normDate(pair.notion.due || ""),
+          // ★ ★★★ 【★ 2026-11-09 修：★ 口径必须和 nVal【完全一致】★★★ ★
+          // ★ ★★ nVal = C.bjMoment(n.reminder.dateTime, false) ★
+          // ★ ★★ ★ 用 normDate 会给纯日期补 "T00:00:00+08:00" ★
+          // ★ ★★ ★ 而 bjMoment 对纯日期只返回 "2026-11-21" ★
+          // ★ ★★ ★ → ★ 两者不等 → ★ 每轮都判「要改」→ ★ 反复推送 ★★
+          // ★ ★★ ⇒ ★ 这里也用 bjMoment，★ 保证基线和比较同口径 ★★
+          reminder:
+            pair.notion && pair.notion.reminder
+              ? C.bjMoment(pair.notion.reminder.dateTime, false)
+              : "",
         };
         const tState = {
           title: pair.todo.title,
