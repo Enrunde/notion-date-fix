@@ -614,6 +614,62 @@ function readTodoProp(task, field) {
 // ★ 六、导出 ★
 // ════════════════════════════════════════════
 
+// ════════════════════════════════════════════
+// ★ 三点五、To Do 列表 ↔ Notion 类别 映射 ★
+// ════════════════════════════════════════════
+
+/**
+ * ★★ 去掉 To Do 列表名里的 emoji / 装饰符 ★★
+ * ★
+ * ★ To Do 的列表名带 emoji（📥收集 / ❤备忘 / 💵购物 …）
+ * ★ 而用户配置的映射键通常是不带 emoji 的纯名字（收集 / 备忘 / 购物 …）
+ * ★ ⇒ ★ 两边都要归一化后才能匹配 ★★
+ * ★
+ * @param s 列表名
+ * @returns {String} 归一化后的名字
+ */
+function stripEmoji(s) {
+  if (!s) return "";
+  return String(s)
+    .replace(/[🀀-🫿☀-➿︀-️←-⇿⬀-⯿ -⁯■-◿]/gu, "")
+    .replace(/[s　]+/g, "")
+    .trim();
+}
+
+/**
+ * ★★ 查 To Do 列表名对应的 Notion 类别名 ★★
+ * ★
+ * ★ 匹配顺序：★ 先精确匹配，★ 再【去 emoji 后】匹配 ★★
+ * ★ 这样配置文件里写 "收集" 或 "📥收集" 都能命中 ★
+ * ★
+ * @param map     {Object} 列表名 → 类别名
+ * @param listName To Do 列表显示名
+ * @returns {String} 类别名（★ 没匹配到返回空串 ★）
+ */
+function categoryOfList(map, listName) {
+  if (!map || !listName) return "";
+  if (map[listName]) return map[listName];
+  const bare = stripEmoji(listName);
+  for (const k of Object.keys(map)) {
+    if (stripEmoji(k) === bare) return map[k];
+  }
+  return "";
+}
+
+/**
+ * ★★ 查 Notion 类别名对应的 To Do 列表名 ★★
+ * ★
+ * @param map     {Object} 列表名 → 类别名
+ * @param catName Notion 类别名
+ * @returns {String} 列表名（★ 没匹配到返回空串 ★）
+ */
+function listOfCategory(map, catName) {
+  if (!map || !catName) return "";
+  for (const k of Object.keys(map)) {
+    if (map[k] === catName) return k;
+  }
+  return "";
+}
 module.exports = {
   FIELD_MAP,
   ID_FIELD,
@@ -636,4 +692,7 @@ module.exports = {
   merge3,
   readNotionProp,
   readTodoProp,
+  stripEmoji,
+  categoryOfList,
+  listOfCategory,
 };
