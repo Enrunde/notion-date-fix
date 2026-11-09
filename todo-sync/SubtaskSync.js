@@ -149,27 +149,76 @@ async function syncSubtasksToTodo(client, listId, taskId, subtasks, opts) {
     byTitle.get(k).push(it);
   }
 
+  // ★ ★★★★ 【★ 2026-11-10 新增：★ 新增清单项时【倒序写入】★★★★ ★
+  // ★ ★★★★ ★
+  // ★ ★★ 背景（★ 用户实测报「子任务顺序反过来」★★）：★★
+  // ★ ★★   · Graph 的 checklistItems 【没有位置字段】，★ 只有 createdDateTime ★★★★
+  // ★ ★★   · API 返回顺序 = 写入顺序（★ 我实测确认 ★）★★
+  // ★ ★★   · 但 To Do 【客户端界面】的渲染顺序 ★★★★
+  // ★ ★★     与 API 顺序不一致 → ★ 表现为【看起来反了】★★
+  // ★ ★★
+  // ★ ★★ 解法：★ 新增时【倒着写】★★★★ ★
+  // ★ ★★   · 界面若按 createdDateTime【降序】渲染 → ★ 倒着写 → ★ 界面显示成正序 ★★★★
+  // ★ ★★   · 界面若按 createdDateTime【升序】渲染 → ★ 倒着写 → ★ 界面显示成倒序 ★★★★
+  // ★ ★★ ★ ⇒ ★ 方向必须【实测确认】，★ 用开关切换 ★★★★
+  // ★ ★★
+  // ★ ★★ 【★ 已实测确认的事实 ★】★★：
+  // ★ ★★   Graph API 返回顺序 = 添加顺序（★ 倒着加丙乙甲 → 读回仍是丙乙甲 ★）★★
+  // ★ ★★   ⇒ ★ 「倒序写入」只在【界面渲染与 API 相反】时才需要 ★★★★
+  // ★ ★★★★ 【★ 2026-11-10 新增：★ 新增清单项时【倒序写入】★★★★ ★
+  // ★ ★★★★ ★
+  // ★ ★★ 背景（★ 用户实测报「子任务顺序反过来」★★）：★★
+  // ★ ★★   · Graph 的 checklistItems 【没有位置字段】，★ 只有 createdDateTime ★★★★
+  // ★ ★★   · API 返回顺序 = 写入顺序（★ 我实测确认：★ 倒着加丙乙甲 → 读回仍是丙乙甲 ★）★★
+  // ★ ★★   · 但 To Do 【客户端界面】的渲染顺序 ★★★★
+  // ★ ★★     与 API 顺序不一致 → ★ 表现为【看起来反了】★★
+  // ★ ★★
+  // ★ ★★ 解法：★ 新增时【倒着写】★★★★ ★
+  // ★ ★★   · 界面若按 createdDateTime【降序】渲染 → ★ 倒着写 → ★ 界面显示成正序 ★★★★
+  // ★ ★★   · 界面若按 createdDateTime【升序】渲染 → ★ 倒着写 → ★ 界面显示成倒序 ★★★★
+  // ★ ★★ ★ ⇒ ★ 方向必须【实测确认】，★ 用开关切换 ★★★★
+  const REVERSE_WRITE = !!(opts && opts.reverseWrite);
+
   // ② 逐个对齐
+  // ★ ★★ 【★ 2026-11-10 重构：★ 拆成两段 ★】★★
+  // ★ ★★ 原因：★ 要【倒序写入】★ 就得先收集「待新增」★★
+  // ★ ★★       ★ 再倒着写；★ 同时「对齐已有」不能受影响 ★★★★
+  const toAdd = [];        // ★ 待新增的（★ 按 Notion 顺序 ★）★★
+  const toSync = [];       // ★ 要对齐勾选状态的（★ { st, it } ★）★★
+
   for (const st of subtasks) {
     const cands = byTitle.get(st.title) || [];
     if (!cands.length) {
-      // ★ To Do 里没有 → 新增 ★
-      try {
-        await client.addChecklistItem(listId, taskId, st.title, st.checked);
-        result.added++;
-      } catch (e) {
-        result.skipped++;
-        // ★ ★★ 记下失败原因（★ 便于排查 ★）★★
-        result.errors = result.errors || [];
-        result.errors.push(
-          "新增「" + st.title + "」失败：" + String(e.message || e).slice(0, 80)
-        );
-      }
+      toAdd.push(st);
       continue;
     }
+    // ★ ★★ 有 → 记下来做勾选状态裁决 ★★
+    toSync.push({ st: st, it: cands[0] });
+    // ★ 标记已处理（★ 避免重复处理同名项 ★）★★
+    byTitle.set(st.title, cands.slice(1));
+  }
 
-    // ★ ★★ 有 → 裁决方向（★ 避免两边互相覆盖 ★）★★
-    const it = cands[0];
+  // ★ ★★ 新增（★ 倒序写入 ★）★★
+  const addList = REVERSE_WRITE ? toAdd.slice().reverse() : toAdd;
+  for (const st of addList) {
+    try {
+      await client.addChecklistItem(listId, taskId, st.title, st.checked);
+      result.added++;
+    } catch (e) {
+      result.skipped++;
+      // ★ ★★ 记下失败原因（★ 便于排查 ★）★★
+      result.errors = result.errors || [];
+      result.errors.push(
+        "新增「" + st.title + "」失败：" + String(e.message || e).slice(0, 80)
+      );
+    }
+  }
+
+  // ★ ★★ 对齐已有的勾选状态（★ 顺序无关 ★）★★
+  for (const pair of toSync) {
+    const st = pair.st;
+    const it = pair.it;
+    // ★ ★★ 裁决方向（★ 避免两边互相覆盖 ★）★★
     if (!!it.isChecked !== !!st.checked) {
       const src = decideCheckSource(
         !!st.checked,          // ★ Notion 侧当前 ★
@@ -190,8 +239,6 @@ async function syncSubtasksToTodo(client, listId, taskId, subtasks, opts) {
         }
       }
     }
-    // ★ 标记已处理（★ 避免重复处理同名项 ★）★★
-    byTitle.set(st.title, cands.slice(1));
   }
 
   // ③ 清理：★ To Do 里有、Notion 里没有的同名项 → 删掉 ★
