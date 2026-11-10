@@ -179,13 +179,74 @@ function getBaseline(baseline, key) {
 }
 
 /**
+ * ★★★ 按【Notion 页面 ID】找基线条目 ★★★ ★
+ *
+ * ★ ★★ 为什么需要这个（★ 2026-11-10 实测踩到 ★★）：★★
+ * ★ ★★ To Do 任务的 ID 【会随所在列表变化】★★
+ * ★ ★★   （★ 实测解码 ID 结构：★ 同一任务在不同列表 → ID 不同，★ 任务 GUID 相同 ★★）
+ * ★ ★★   → ★ 用户在客户端把任务拖到别的列表 → ★ To Do ID 变了 ★★
+ * ★ ★★   → ★ 按 To Do ID 索引的基线【找不到这条了】★★
+ * ★ ★★   → ★ prev 为 undefined → ★ setBaseline 把 tl 清空 ★★
+ * ★ ★★   → ★ 裁决拿到 base.tl="" → ★ 判「无基线」→ ★ 照旧按 Notion 类别搬回 ★★
+ * ★ ★★   → ★★ 「移了又回来」★★★★ ★
+ * ★ ★★
+ * ★ ★★ 而 Notion 页面 ID（pid）★ 【拖动列表不会变】★★ → ★ 用它做稳定锚点 ★★
+ *
+ * @param {Object} baseline 基线对象
+ * @param {String} pid     Notion 页面 ID
+ * @returns {Object|null}  ★ 命中的条目（★ 含 key ★）／找不到返回 null ★
+ */
+function findBaselineByPid(baseline, pid) {
+  if (!baseline || !pid) return null;
+  for (const k of Object.keys(baseline)) {
+    const e = baseline[k];
+    if (e && e.pid === pid) return { key: k, entry: e };
+  }
+  return null;
+}
+
+/**
+ * ★★★ 找基线条目（★ 先按 To Do ID，★ 找不到再按 Notion 页面 ID ★）★★★ ★
+ *
+ * ★ ★★ 为什么要两级查找 ★★
+ * ★ ★★   · 一级：To Do ID（★ 绝大多数情况命中 ★）
+ * ★ ★★   · 二级：Notion 页面 ID（★ To Do ID 漂移时的兜底 ★）
+ * ★ ★★     → ★ ★ 保证【拖动列表后证据不丢】★★
+ */
+function getBaselineAny(baseline, key, pid) {
+  const direct = getBaseline(baseline, key);
+  if (direct) return direct;
+  const byPid = findBaselineByPid(baseline, pid);
+  return byPid ? byPid.entry : null;
+}
+
+/**
  * ★ 记一条基线（★ 记录同步后两边各是什么 ★）★★
  */
 function setBaseline(baseline, key, notionVal, todoVal, meta) {
   // ★ ★★ 保留【miss】（★ 首次发现「To Do 里读不到」的时间 ★）★★
   // ★ ★★ 用途：★ 删除判定要【连续多轮】都读不到 ★ ��� 才算真删除 ★★
   // ★ ★★ （★ Graph 的列表 API【会偶发漏返】★ → ★ 单轮读不到不能信 ★）★★
-  const prev = baseline[key];
+  let prev = baseline[key];
+
+  // ★ ★★★★ 【★ 2026-11-10 修：★ prev 缺失时【按 pid 继承】★★★★ ★
+  // ★ ★★ 背景（★ 实测踩到 ★）：★★
+  // ★ ★★   To Do 任务 ID 会随【所在列表】变化（★ 拖动列表 → ID 变 ★）
+  // ★ ★★   ⇒ ★ 用户拖动后 ★ prev = baseline[新ID] = undefined ★
+  // ★ ★★   ⇒ ★ 原来 tl = prev.tl || "" → ★ 【tl 被清空】★★
+  // ★ ★★   ⇒ ★ 裁决拿到 base.tl="" → 判「无基线」→ ★ 按 Notion 类别搬回 ★★
+  // ★ ★★   ⇒ ★★ 「移了又回来」★★★★ ★
+  // ★ ★★ 修法：★ Notion 页面 ID（pid）★ 拖动列表不会变 ★ → ★ 用它找旧条目 ★
+  const pidIn = (meta && meta.pid) || "";
+  let staleKey = "";
+  if (!prev && pidIn) {
+    const byPid = findBaselineByPid(baseline, pidIn);
+    if (byPid && byPid.key !== key) {
+      prev = byPid.entry;
+      staleKey = byPid.key;   // ★ 旧 key ★ 稍后删掉（★ 同一页面不该有两条基线 ★）
+    }
+  }
+
   baseline[key] = {
     n: notionVal,
     t: todoVal,
@@ -209,10 +270,21 @@ function setBaseline(baseline, key, notionVal, todoVal, meta) {
     // ★ ★★   ★ nc = 上一轮同步后 Notion 的类别名 ★
     // ★ ★★ ⇒ ★ 两边都变了，按「谁更新」裁决 ★★
     // ★ ★★ ⇒ ★ 本地用去 emoji 归一化名字（★ To Do 侧 emoji 会变 ★）★★
+    // ★ ★★★ 【★ 2026-11-10 修：★ 继承时【不能因为 prev 缺失就清空】★★★ ★
+    //   ★ prev 现在可能来自【pid 查找】★ → ★ tl/nc 能跨 ID 继承 ★
     tl: (meta && meta.tl) || (prev && prev.tl) || "",
     nc: (meta && meta.nc) || (prev && prev.nc) || "",
     u: Date.now(),
   };
+
+  // ★ ★★★★ 【★ 2026-11-10 修：★ 删掉【同 pid 的旧 key】★★★★ ★
+  // ★ ★★ 为什么要删（★ 实测踩到 ★）：★★
+  // ★ ★★   To Do ID 变了 → ★ 基线里同一个 Notion 页面有【两条】基线 ★★
+  // ★ ★★   → ★ 旧那条的 tl 是【旧列表】★ → ★ 裁决可能读到【过期证据】★★
+  // ★ ★★   → ★ 也会让基线条数虚高（★ 实测基线里有 2 条同 pid ★）★★
+  if (staleKey && baseline[staleKey]) {
+    delete baseline[staleKey];
+  }
 }
 
 // ════════════════════════════════════════════
@@ -1198,6 +1270,8 @@ module.exports = {
   loadBaseline,
   saveBaseline,
   getBaseline,
+  findBaselineByPid,
+  getBaselineAny,
   setBaseline,
   norm,
   normDate,
