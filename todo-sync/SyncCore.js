@@ -1083,6 +1083,40 @@ function listOfCategory(map, catName) {
   }
   return "";
 }
+
+/**
+ * ★ ★★★★ 【★ 2026-11-10 新增：★ 多类别安全写回 ★】★★★ ★
+ *
+ * ★ ★★ 背景（★ 用户 2026-11-10 指出 ★）：★★
+ * ★   ★「Notion 一个任务可以设【多个类别】，★ 而 To Do 只能选【一个分类】」★★
+ * ★   ★ → ★ Notion 的「类别」是【多值 relation】★★
+ * ★   ★ → ★ 但 Notion API 写 relation 时是【整组替换】★★
+ * ★   ★ → ★ 原来写 `relation: [{id: newCatId}]` → ★ 【你设的其它类别全被抹掉】★★
+ * ★
+ * ★ ★★ 修法：★★
+ * ★   ★ 写回时【保留原有的其它类别】★★ → ★ 只把【映射到 To Do 列表的那个类别】换掉 ★★
+ * ★   ★ · 其它类别（★ 你自己设的 ★）→ ★ 原样保留 ★★
+ * ★   ★ · 与 To Do 列表对应的类别 → ★ 替换成新的 ★★
+ *
+ * @param {Array}  currentIds  当前 Notion 上的全部类别 ID
+ * @param {String} newCatId    新的类别 ID（★ 要写进去的 ★）
+ * @param {String} oldCatId    旧的类别 ID（★ 要被替换掉的 ★）
+ * @returns {Array} 写回用的完整 ID 数组
+ */
+function mergeCategoryIds(currentIds, newCatId, oldCatId) {
+  const cur = Array.isArray(currentIds) ? currentIds.filter(Boolean) : [];
+  const out = [];
+  // ★ 保留其它类别（★ 去掉【旧的那个】和【重复的】★★）
+  for (const id of cur) {
+    if (id === oldCatId) continue;   // ★ 旧的会被新的取代 ★
+    if (id === newCatId) continue;   // ★ 新的稍后统一加 ★
+    if (out.indexOf(id) >= 0) continue;
+    out.push(id);
+  }
+  // ★ 加上新的（★ 放在最后 ★ → ★ 它成为 relIds[0] ★ → ★ 代码取第一个时就是它 ★）
+  if (newCatId) out.push(newCatId);
+  return out;
+}
 /**
  * ★ ★★★ 【★ 2026-11-09 晚：★ 删除判定 —— 【连续多轮】才算真删除 ★】★★★ ★
  *
@@ -1186,6 +1220,7 @@ module.exports = {
   resolveCategoryChange,
   categoryOfList,
   listOfCategory,
+  mergeCategoryIds,
   graphDueToBjDay,
   graphReminderToBjMoment,
   notionDateValue,
