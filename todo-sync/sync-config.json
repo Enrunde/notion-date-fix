@@ -22,5 +22,6 @@
   "syncAllTodoLists": true,
   "migrateToCorrectList": true,
   "pullCategoryActive": true,
-  "subtaskReverseWrite": false
+  "subtaskReverseWrite": false,
+  "todoDeletedAction": "archive"
 }
