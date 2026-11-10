@@ -197,6 +197,20 @@ function setBaseline(baseline, key, notionVal, todoVal, meta) {
     // ★ ★★ ★ 没有它 → ★ Notion 删了以后 ★ To Do 任务【删不掉】★★
     // ★ ★★ ★ 而且它会被【第四轮拉回】重新拉回 Notion → ★ 「删了又出来」★★
     pid: (meta && meta.pid) || (prev && prev.pid) || "",
+    // ★ ★★★★ 【★ 2026-11-10 新增：★ 记「列表名」与「类别」★】★★★ ★
+    // ★
+    // ★ ★★ 为什么要记（★ 实测踩到 ★）：★★
+    // ★ ★★ 用户在 To Do 侧手动把任务从「收集」移到「任务」★★
+    // ★ ★★ ⇒ ★ 下一轮归位看到 Notion 类别还是「任务收集」★★
+    // ★ ★★ ⇒ ★ 把它搬回去「收集」★★ ★ ← 用户感觉：「移了又回来了」★★★★ ★
+    // ★ ★★
+    // ★ ★★ 解法：★ ★
+    // ★ ★★   ★ tl = 上一轮同步后这条任务在 To Do 的哪个列表 ★
+    // ★ ★★   ★ nc = 上一轮同步后 Notion 的类别名 ★
+    // ★ ★★ ⇒ ★ 两边都变了，按「谁更新」裁决 ★★
+    // ★ ★★ ⇒ ★ 本地用去 emoji 归一化名字（★ To Do 侧 emoji 会变 ★）★★
+    tl: (meta && meta.tl) || (prev && prev.tl) || "",
+    nc: (meta && meta.nc) || (prev && prev.nc) || "",
     u: Date.now(),
   };
 }
@@ -881,6 +895,143 @@ function readTodoProp(task, field) {
 // ════════════════════════════════════════════
 
 /**
+ * ★★★★ 【★ 2026-11-10 新增：★ 列表/类别 的三方裁决 ★★★★ ★
+ *
+ * ★ ★★ 解决什么问题（★ 用户实测报的两个 bug 的共同根因 ★）：★★
+ * ★ ★★
+ * ★ ★★ ① 用户在 To Do 手动把「继续交易提醒系统开发」从「收集」移到「任务」★★
+ * ★ ★★    ⇒ ★ 当时进去了 ★ ★ 但过一两分钟【又回到收集】★★
+ * ★ ★★
+ * ★ ★★ ② 用户在 To Do 手动把「看《缠论概念梳理》视频」从「备忘」移到「学习」★★
+ * ★ ★★    ⇒ ★ To Do 侧没被还原 ★ ★ 但 Notion 侧类别也没跟着改 ★★★★
+ * ★ ★★
+ * ★ ★★ 共同根因：★ 归位轮【只看 Notion 类别】★ → ★ 单向 ★★
+ * ★ ★★   ⇒ ★ 用户在 To Do 侧的改动被【无视】★★ → ★ 被 Notion 的旧值拉回去 ★★
+ * ★ ★★
+ * ★ ★★ 修法：★ 三方裁决（★ 用基线当「第三份证据」★★）★★
+ * ★ ★★   base.tl = 上轮同步后 To Do 侧所在列表（★ 归一化 ★）★★
+ * ★ ★★   base.nc = 上轮同步后 Notion 侧类别名 ★★
+ * ★ ★★
+ * ★ ★★   · 只有 To Do 变了 → ★ 用户在 To Do 改的 → ★ 【写回 Notion 类别】★★
+ * ★ ★★   · 只有 Notion 变了 → ★ 用户在 Notion 改的 → ★ 【搬 To Do 任务】★★
+ * ★ ★★   · 两边都没变 → ★ 无事可做 ★★
+ * ★ ★★   · 两边都变了 → ★ 按【谁更新】裁决（★ 用 lastModifiedDateTime ★）★★
+ * ★ ★★
+ * ★ ★★ ★★ 关键：★ 移动任务会【换 ID】★★ → ★ 归位轮搬完之后要回写新 ID ★★
+ * ★ ★★ ★★ 否则下一轮按旧 ID 找不到 → ★ 无限重复搬 ★★★★
+ *
+ * @param {Object} p
+ * @param {string} p.todoList   To Do 侧当前所在列表名（★ 原始显示名 ★）
+ * @param {string} p.notionCat  Notion 侧当前类别名
+ * @param {Object} p.base       基线条目（★ 可能为 null ★）
+ * @param {Number} p.todoTime   To Do 侧 lastModifiedDateTime（★ 毫秒 ★）
+ * @param {Number} p.notionTime Notion 侧 last_edited_time（★ 毫秒 ★）
+ * @returns {{ action: String, reason: String }}
+ *          ★ action: "pull-cat"（★ 写回 Notion 类别 ★）
+ *                    / "push-list"（★ 搬 To Do 任务 ★）
+ *                    / "none"（★ 不用动 ★）
+ */
+function resolveCategoryChange(p) {
+  const todoList = p && p.todoList ? String(p.todoList) : "";
+  const notionCat = p && p.notionCat ? String(p.notionCat) : "";
+  const base = p && p.base ? p.base : null;
+
+  // ★ ★★ 没有基线（★ 从没同步过 ★）→ ★ 不裁决 ★ → ★ 交给归位轮按 Notion 为准 ★★
+  if (!base || (!base.tl && !base.nc)) {
+    return { action: "none", reason: "无基线记录，按 Notion 类别为准" };
+  }
+
+  const baseTl = C_norm(base.tl);
+  const baseNc = String(base.nc || "");
+  const curTl = C_norm(todoList);
+  const curNc = String(notionCat || "");
+
+  const todoChanged = !!baseTl && curTl !== baseTl;
+  const notionChanged = !!baseNc && curNc !== baseNc;
+
+  // ★ ★★ 只有 To Do 侧变了 → ★ 用户在 To Do 改的 → ★ 写回 Notion 类别 ★★
+  if (todoChanged && !notionChanged) {
+    return {
+      action: "pull-cat",
+      reason:
+        "★ 用户在 To Do 把任务移到「" + todoList + "」★ → ★ 写回 Notion 类别 ★",
+    };
+  }
+
+  // ★ ★★ 只有 Notion 侧变了 → ★ 用户在 Notion 改的 → ★ 搬 To Do 任务 ★★
+  if (!todoChanged && notionChanged) {
+    return {
+      action: "push-list",
+      reason:
+        "★ 用户在 Notion 改了类别「" + baseNc + "」→「" + curNc +
+        "」★ → ★ 搬 To Do 任务 ★",
+    };
+  }
+
+  // ★ ★★ 两边都变了 → ★ 按【谁更新】裁决 ★★
+  if (todoChanged && notionChanged) {
+    const tT = p.todoTime || 0;
+    const nT = p.notionTime || 0;
+    if (tT > nT) {
+      return {
+        action: "pull-cat",
+        reason:
+          "★ 两边都改了 ★ ★ 但 To Do 更晚（★ " + new Date(tT).toLocaleString("zh-CN") +
+          " ★）★ → ★ 以 To Do 为准 ★",
+      };
+    }
+    return {
+      action: "push-list",
+      reason:
+        "★ 两边都改了 ★ ★ 但 Notion 更晚（★ " + new Date(nT).toLocaleString("zh-CN") +
+        " ★）★ → ★ 以 Notion 为准 ★",
+    };
+  }
+
+  // ★ ★★ 两边都没变 → ★ 但位置不对 → ★ 交给归位轮搬（★ 可能是首次归位 ★）★★
+  return { action: "none", reason: "两边都没变" };
+}
+
+/**
+ * ★★ 列表名的归一化（★ 去 emoji ★ + 去空白 ★）★★
+ * ★ ★★ 为什么不直接用 stripEmoji：★ 那个是导出函数，★ 这里做成内部工具 ★★
+ */
+function C_norm(s) {
+  if (!s) return "";
+  return stripEmoji(String(s));
+}
+
+/**
+ * ★★★★ 【★ 2026-11-10 新增：★ 归一化的列表查找 ★★★★ ★
+ * ★
+ * ★ ★★ 为什么必须有这个（★ 实测踩到 ★）：★★
+ * ★ ★★ To Do 的列表 emoji 【会被换掉】★★
+ * ★ ★★   备忘 → 新图标 / 学习 → 新图标 / 购物 → 新图标（★ 2026-11-10 实测 ★）★★
+ * ★ ★★ 而配置文件 sync-config.json 里写的是【旧 emoji】★★
+ * ★ ★★ ⇒ ★ `targets.find(l => l.displayName === wantName)` 【精确匹配会失败】★★
+ * ★ ★★ ⇒ ★ 「个人备忘」「学习内容」「购物清单」三个类别的归位【全部被跳过】★★
+ * ★ ★★ ⇒ ★ 用户在 Notion 改类别 → ★ To Do 侧【纹丝不动】★★★★ ★
+ * ★ ★★
+ * ★ ★★ 修法：★ 所有列表查找统一走这个函数 ★★
+ * ★ ★★   ① 先精确匹配 ★★ ★ ② 再【去 emoji + 去空白】匹配 ★★
+ * ★ ★★
+ * ★ @param {Array}  lists  列表数组
+ * ★ @param {string} name   目标名字（★ 可以带 emoji，★ 也可以不带 ★）
+ * ★ @returns {Object|null}
+ */
+function findListByName(lists, name) {
+  if (!lists || !lists.length || !name) return null;
+  // ① 精确匹配
+  let hit = lists.find((l) => l.displayName === name);
+  if (hit) return hit;
+  // ② 归一匹配（★ 去 emoji ★）
+  const want = stripEmoji(name);
+  if (!want) return null;
+  hit = lists.find((l) => stripEmoji(l.displayName) === want);
+  return hit || null;
+}
+
+/**
  * ★★ 去掉 To Do 列表名里的 emoji / 装饰符 ★★
  * ★
  * ★ To Do 的列表名带 emoji（📥收集 / ❤备忘 / 💵购物 …）
@@ -1031,6 +1182,8 @@ module.exports = {
   readNotionProp,
   readTodoProp,
   stripEmoji,
+  findListByName,
+  resolveCategoryChange,
   categoryOfList,
   listOfCategory,
   graphDueToBjDay,
