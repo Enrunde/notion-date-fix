@@ -350,7 +350,7 @@ async function readTodo() {
 
   // ★ 默认列表（★ 优先用配置的 todoListName ★）★★
   const list =
-    targets.find((l) => l.displayName === cfg.todoListName) || targets[0];
+    C.findListByName(targets, cfg.todoListName) || targets[0];
   cfg.todoListId = list.id;
 
   // ★ ★★ 读所有列表的任务，★ 每条打上 _list（★ 所属列表 ★）★★
@@ -1375,7 +1375,7 @@ async function runSync(pairs, todoCtx, baseline) {
           const wantName = pair.notion.targetListName;
           const wantList =
             (wantName &&
-              todoCtx.targets.find((l) => l.displayName === wantName)) ||
+              C.findListByName(todoCtx.targets, wantName)) ||
             list;
           const payload = notionToTodoTask(pair.notion);
           const created = await client.createTask(wantList.id, payload);
@@ -1491,7 +1491,7 @@ async function runSync(pairs, todoCtx, baseline) {
           // ★ ★★ 【★ 2026-11-09 改：★ 用任务【实际所在列表】★★】★★★ ★
           // ★ ★ 以前写死 list.id（★ 默认列表 ★）→ ★ 多列表后更新会找不到任务 ★★
           const curList =
-            todoCtx.targets.find((l) => l.displayName === pair.todo._list) || list;
+            C.findListByName(todoCtx.targets, pair.todo._list) || list;
           await client.updateTask(curList.id, pair.todo.id, m.pushPatch);
           stat.pushed.push({
             title,
@@ -1592,6 +1592,17 @@ async function runSync(pairs, todoCtx, baseline) {
           // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 记 Notion 页面 ID ★】★★★ ★
           // ★ ★★ 用途：★ 检出「用户在 Notion 删了页面」→ ★ To Do 侧也删 ★★★★
           pid: (pair.notion && pair.notion.pageId) || "",
+          // ★ ★★★★ 【★ 2026-11-10 修：★ 【不要】在这里写 tl / nc ★】★★★ ★
+          // ★ ★★
+          // ★ ★★ 原因（★ 实测踩到 ★★ 这是「移了又回来」的真正根因 ★）：★★
+          // ★ ★★   · 主同步 runSync 【在归位轮之前】写基线 ★★
+          // ★ ★★   · 如果这里把 tl 更新成【当前列表】★★
+          // ★ ★★     → ★ 归位轮做裁决时 ★ 「上轮的位置」这个证据【已经被覆盖】★★
+          // ★ ★★     → ★ 永远判「两边都没变」★★
+          // ★ ★★     → ★ 于是【照旧按 Notion 类别搬回去】★★ → ★ 「移了又回来」★★★★ ★
+          // ★ ★★
+          // ★ ★★ ⇒ ★ tl / nc 只能由【归位轮】在【裁决完之后】写 ★★
+          // ★ ★★ ⇒ ★ 这里【不传】→ ★ setBaseline 会自动保留【上一轮的值】★★★★ ★
         });
       }
     } catch (e) {
@@ -1622,7 +1633,7 @@ async function handleDeletedInNotion(deletedList, todoCtx) {
     if (!t) continue;                    // ★ To Do 侧已经没了 ★
     // ★ listId：★ 优先用任务自带的 ★ → ★ 兜底用映射表反查 ★
     const listId = t._listId ||
-      (todoCtx.targets.find((l) => l.displayName === t._list) || {}).id;
+      (C.findListByName(todoCtx.targets, t._list) || {}).id;
     if (!listId) {
       stat.errors.push({ title, msg: "找不到所属列表，★ 无法删除 ★" });
       continue;
@@ -1768,12 +1779,93 @@ async function relocateAll(notionRows, todoCtx, baseline) {
     if (!cat) continue;
     const wantName = C.listOfCategory(map, cat);
     if (!wantName) continue;
-    const wantList = targets.find((l) => l.displayName === wantName);
+    const wantList = C.findListByName(targets, wantName);
     if (!wantList) continue;
     checked++;
 
+    // ★ ★★★★ 【★ 2026-11-10 新增：★ 三方裁决 ★★★★ ★
+    // ★
+    // ★ ★★ 为什么要有裁决（★ 用户实测报的两个 bug 的共同根因 ★）：★★
+    // ★ ★★   · 用户在 To Do 手动把任务从「收集」移到「任务」★★
+    // ★ ★★     ⇒ ★ 当时进去了 ★ ★ 但过一两分钟【又回到收集】★★
+    // ★ ★★   · 用户在 To Do 手动把「缠论视频」从「备忘」移到「学习」★★
+    // ★ ★★     ⇒ ★ To Do 侧没被还原 ★ ★ 但 Notion 侧类别也没跟着改 ★★★★
+    // ★ ★★
+    // ★ ★★ 共同根因：★ 归位轮【只看 Notion 类别】★ → ★ 单向 ★★
+    // ★ ★★   ⇒ ★ 用户在 To Do 侧的改动被【无视】★★ → ★ 被 Notion 的旧值拉回去 ★★
+    // ★ ★★
+    // ★ ★★ 裁决依据（★ 用基线当「第三份证据」★★）：★★
+    // ★ ★★   · base.tl = 上轮同步后在 To Do 的列表 ★
+    // ★ ★★   · base.nc = 上轮同步后 Notion 的类别名 ★
+    // ★ ★★   · 只有 To Do 变了 → ★ 写回 Notion 类别（★ 不搬 ★）★★
+    // ★ ★★   · 只有 Notion 变了 → ★ 搬 To Do 任务（★ 原有行为 ★）★★
+    // ★ ★★   · 两边都变了 → ★ 按「谁更新」裁决 ★★
+    const todoIdOfPage = C.readNotionProp(pr, "ToDo ID") || "";
+    const allTodoTasks = Object.keys(tasksByList).flatMap(
+      (k) => tasksByList[k]
+    );
+    const curTask = todoIdOfPage
+      ? allTodoTasks.find((t) => t.id === todoIdOfPage)
+      : null;
+    if (curTask) {
+      const baseEntry = baseline ? C.getBaseline(baseline, curTask.id) : null;
+        const verdict = C.resolveCategoryChange({
+        todoList: curTask._list || "",
+        notionCat: cat || "",
+        base: baseEntry,
+        todoTime: Date.parse(curTask.lastModifiedDateTime || 0),
+        notionTime: Date.parse(page.last_edited_time || 0),
+      });
+      if (verdict.action === "pull-cat") {
+        // ★ ★★ 用户在 To Do 改了分类 → ★ 把 Notion 的「类别」同步过去 ★★
+        // ★ ★★ ⇒ ★ 下一轮 Notion 类别也对了 → ★ 不会再被拉回来 ★★
+        const newCatName = C.categoryOfList(map || {}, curTask._list || "");
+        const newCatId = newCatName ? catCache.nameToId[newCatName] : "";
+        if (newCatId) {
+          if (DRY) {
+            stat.moved.push({
+              title,
+              action:
+                "★ 用户在 To Do 移到「" + (curTask._list || "") +
+                "」★ → ★ 应写回 Notion 类别「" + newCatName + "」（干跑）",
+            });
+          } else {
+            await nc.updatePage(
+              page.id,
+              filterProps({ "类别": { relation: [{ id: newCatId }] } })
+            );
+            stat.moved.push({
+              title,
+              action:
+                "★ 用户在 To Do 移到「" + (curTask._list || "") +
+                "」★ → ★ 已写回 Notion 类别「" + newCatName + "」",
+            });
+            moved++;
+          }
+          // ★ ★★★★ 【★ 2026-11-10 新增：★ 裁决后【更新基线的 tl / nc】★】★★★ ★
+          // ★ ★★ 用途：★ 把「新的共识」记下来 ★★
+          // ★ ★★ ★ tl = 现在它在哪个列表 ★★ nc = 现在 Notion 的类别 ★★
+          // ★ ★★ ★ 不更新 → ★ 下一轮又拿【旧证据】判 → ★ 反复裁决 ★★
+          if (baseline) {
+            const be = C.getBaseline(baseline, curTask.id);
+            if (be) {
+              be.tl = C.stripEmoji(curTask._list || "");
+              be.nc = newCatName || cat || "";
+              be.u = Date.now();
+            }
+          }
+        }
+        continue;
+      }
+    }
+
     // ★ ★ 目标列表里有没有同名任务？★★
-    const inTarget = (tasksByList[wantName] || []).filter(
+    // ★ ★★ 【★ 2026-11-10 修：★ key 用【实际显示名】★】★★
+    // ★ ★★ ★ tasksByList 的 key 是 L.displayName（★ 实际名 ★）★★
+    // ★ ★★ ★ 而 wantName 是【配置里的旧名】（★ emoji 可能已变 ★）★★
+    // ★ ★★ ★ ⇒ ★ 用 wantName 查会拿到 undefined ★ → ★ 目标列表的任务查不到 ★★★
+    const wantKey = wantList.displayName;
+    const inTarget = (tasksByList[wantKey] || []).filter(
       (t) => C.norm(t.title) === C.norm(title) && t.status !== "completed"
     );
     if (inTarget.length) {
@@ -1795,6 +1887,17 @@ async function relocateAll(notionRows, todoCtx, baseline) {
             action: "ID 改指向「" + wantName + "」里的那条",
           });
           moved++;
+        }
+      }
+      // ★ ★★★★ 【★ 2026-11-10 新增：★ 已在正确位置 → ★ 刷新基线的 tl / nc ★】★★★ ★
+      // ★ ★★ ★ 不刷新 → ★ 下一轮拿【旧 tl】当证据 ★→ ★ 误判成「用户在 To Do 改了」★★
+      // ★ ★★ ★ ⇒ ★ 白白把 Notion 类别改回去 ★★★★ ★
+      if (baseline && todoId) {
+        const nb = C.getBaseline(baseline, todoId);
+        if (nb) {
+          nb.tl = C.stripEmoji(wantKey);
+          nb.nc = cat || "";
+          nb.u = Date.now();
         }
       }
       continue;
@@ -1877,7 +1980,7 @@ async function relocateAll(notionRows, todoCtx, baseline) {
       continue;
     }
     const src = same[0];
-    const fromList = targets.find((l) => l.displayName === src._list);
+    const fromList = C.findListByName(targets, src._list);
     if (!fromList) continue;
 
     if (DRY) {
@@ -1892,8 +1995,41 @@ async function relocateAll(notionRows, todoCtx, baseline) {
           "ToDo ID": { rich_text: [{ text: { content: mv.newTask.id } }] },
         }));
         // ★ 目标列表的缓存也要更新 ★
-        mv.newTask._list = wantName;
-        tasksByList[wantName].push(mv.newTask);
+        mv.newTask._list = wantKey;
+        tasksByList[wantKey].push(mv.newTask);
+        // ★ ★★★★ 【★ 2026-11-10 新增：★ 搬完必须更新基线 ★】★★★ ★
+        // ★ ★★ 原因（★ 实测踩到 ★）：★★
+        // ★ ★★ 搬移会【换任务 ID】★★ → ★ 旧 key（★ 原 ID ★）留在基线里 ★
+        // ★ ★★ ⇒ ★ 下一轮裁决读到的是【旧基线】★★
+        // ★ ★★ ⇒ ★ 判成「用户在 To Do 改了」→ ★ 反向写 Notion 类别 ★★ → ★ 循环 ★★
+        // ★ ★★ ⇒ ★ 必须把【新 ID + 新列表 + 新类别】写进基线 ★★★★
+        if (baseline) {
+          const oldEntry = C.getBaseline(baseline, src.id);
+          C.setBaseline(
+            baseline,
+            mv.newTask.id,
+            oldEntry && oldEntry.n ? oldEntry.n : { title: title },
+            oldEntry && oldEntry.t ? oldEntry.t : { title: title },
+            {
+              nT: Date.parse(page.last_edited_time || 0),
+              tT: Date.parse(mv.newTask.lastModifiedDateTime || 0),
+              pid: page.id,
+              tl: C.stripEmoji(wantKey),
+              nc: cat,
+            }
+          );
+          // ★ ★★ 旧 key 删掉（★ 任务已经不存在了 ★）★★
+          delete baseline[src.id];
+          // ★ ★★★★ 【★ 2026-11-10 新增：★ 裁决后的新共识也要写 ★】★★★ ★
+          // ★ ★★ ★ tl = 搬完后的列表 ★★ nc = Notion 侧的类别 ★★
+          // ★ ★★ ★ 不写 → ★ 下一轮拿【旧 tl】判 → ★ 误判成「用户在 To Do 改了」★★
+          const nb = baseline[mv.newTask.id];
+          if (nb) {
+            nb.tl = C.stripEmoji(wantKey);
+            nb.nc = cat || "";
+            nb.u = Date.now();
+          }
+        }
         stat.moved.push({
           title,
           action:
@@ -2007,7 +2143,7 @@ async function syncAllSubtasks(notionRows, todoCtx, pairs) {
       // ★ ★★ ⇒ ★ 必须用任务自己所在列表的 ID ★★★★
       const tdListId =
         td._listId ||
-        (todoCtx.targets.find((l) => l.displayName === td._list) || {}).id ||
+        (C.findListByName(todoCtx.targets, td._list) || {}).id ||
         list.id;
       const r = await SUB.syncSubtasksToTodo(
         client,
