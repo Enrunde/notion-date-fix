@@ -129,18 +129,21 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
   }));
 
   if (pageId) {
-    // ★ 清掉旧块 ★
-    // ★ ★★ 2026-11-08 修：★ 已归档的块不能再 PATCH ★★
-    // ★ 报错：★ "Can't edit block that is archived" ★
-    // ★ 原因：★ 上一轮已经归档过，★ 这轮又去归档同一个块 → ★ Notion 拒绝 ★
-    // ★ 修法：★ 先判断 archived 状态，★ 只归档还没归档的 ★
+    // ★ ★★ 清掉旧块 ★★
+    // ★ ★★★★ 【★ 2026-11-10 修（★ 「移了又回来」的真正根因 ★）：★★ ★★
+    // ★ ★★ ★ 原来用 PATCH {archived:true} 归档 ★★
+    // ★ ★★ ★ ★ 实测：★ 归档【不生效】★ → ★ Notion 读回来的块 archived 仍是 false ★★
+    // ★ ★★ ★ ★ → ★ 每轮都追加新块、旧块还在 ★★ → ★ 内容【重复两遍】★★
+    // ★ ★★ ★ ★ → ★ JSON 拼起来变成 }{ → ★ ★解析失败★★ → ★ 基线读不出来 ★★
+    // ★ ★★ ★ ★ → ★ loadBaselineSmart 退回【本地旧文件】→ ★ 裁决拿到【旧证据】★★
+    // ★ ★★ ★ ★ → ★ 判成「两边都没变」→ ★ 照旧搬回原列表 → ★ ★「移了又回来」★★★ ★★
+    // ★ ★★ ★ ★ ⇒ ★ 改用 DELETE（★ 真删 ★）★★
     const kids = await api("/blocks/" + pageId + "/children?page_size=100", "GET", null, token);
     for (const b of kids.results || []) {
-      if (b.archived || b.in_trash) continue;   // ★ 已归档 → 跳过 ★
       try {
-        await api("/blocks/" + b.id, "PATCH", { archived: true }, token);
+        await api("/blocks/" + b.id, "DELETE", null, token);
       } catch (e) {
-        // ★ 归档失败不致命，★ 大概率是已被 Notion 自动清理 ★
+        // ★ 删除失败不致命（★ 大概率是已被 Notion 自动清理 ★）
       }
     }
     for (let i = 0; i < blocks.length; i += 80) {
@@ -220,6 +223,24 @@ async function loadBaselineFromNotion(api, dsId, token) {
       try {
         return JSON.parse(txt);
       } catch (e) {
+        // ★ ★★★★ 【★ 2026-11-10 加：★ 内容重复时的容错 ★】★★★ ★
+        // ★ ★★ 根因（★ 实测踩到 ★）：★★
+        // ★ ★★   旧块没被真正清掉（★ 归档不生效 ★）→ ★ 每轮追加 → ★ 内容重复两遍 ★★
+        // ★ ★★   → ★ JSON 变成 }{ → ★ 整体解析失败 → ★ ★基线全废★★ ★★
+        // ★ ★★   → ★ 同步退回【本地旧文件】→ ★ 裁决拿到旧证据 → ★ ★「移了又回来」★★★ ★★
+        // ★ ★★
+        // ★ ★★ 修法：★ 逐块试拼（★ 找出能解析的那一段 ★）★★
+        // ★ ★★ ★ 内容是「完整JSON + 完整JSON」★ → ★ 找到第二个 { 的位置 → ★ 取后面那段 ★★
+        const idx = txt.indexOf("{", 1);
+        if (idx > 0) {
+          const tail = txt.slice(idx);
+          try {
+            const obj = JSON.parse(tail);
+            console.error("  [warn] 基线内容有重复（★ 已截取后半段 ★）★ " +
+              Object.keys(obj).length + " 条");
+            return obj;
+          } catch (e2) { /* 继续试 */ }
+        }
         /* ★ 这一页解析失败 → 继续找下一页 ★ */
       }
     }
