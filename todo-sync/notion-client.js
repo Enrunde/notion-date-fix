@@ -63,7 +63,11 @@ class RateLimiter {
 const limiter = new RateLimiter(3);
 
 // ── 统一请求 ─────────────────────────────────────────────
-async function callApi(method, endpoint, body, apiVersion) {
+/**
+ * ★★★★★ ★★★★★ 【★ 2026-11-10 加了重试次数 ★★★★★★★★★★★
+ * @param {Number} retryCount 已重试次数（内部调用）
+ */
+async function callApi(method, endpoint, body, apiVersion, retryCount) {
   const token = loadToken();
   if (!token) {
     throw new Error(
@@ -74,6 +78,7 @@ async function callApi(method, endpoint, body, apiVersion) {
   await limiter.wait();
 
   const opts = {
+    __retry: retryCount || 0,
     method: method,
     headers: {
       Authorization: "Bearer " + token,
@@ -92,8 +97,32 @@ async function callApi(method, endpoint, body, apiVersion) {
   const text = await resp.text();
 
   if (resp.status === 429) {
-    const wait = resp.headers.get("retry-after") || "2";
-    throw new Error("Notion 触发限速（429），请 " + wait + " 秒后重试");
+    // ★ ★★★★ 【★ 2026-11-10 修：★ 429 自动重试 ★】★★★ ★
+    // ★ ★★
+    // ★ ★★ 原因（★ 实测踩到 ★）：★★
+    // ★ ★★   · Notion 的限流是【每分钟 N 次】★★ → ★ 密集同步必然触发 ★★
+    // ★ ★★   · 原来 429 直接抛错 → ★ 整轮失败 → ★ exit 1 ★★
+    // ★ ★★   · ★ 实测连挂 3 轮（★ 都是 429 ★）★★
+    // ★ ★★
+    // ★ ★★ 修法：★ 按 retry-after 等一会再重试 ★★
+    // ★ ★★   · 最多重试 4 次 ★★ → ★ 累计可等约 2 分钟 ★★
+    // ★ ★★   · 仍失败才抛错（★ 那才是真问题 ★）★★
+    const retryAfter = parseInt(
+      resp.headers.get("retry-after") || "3", 10
+    ) || 3;
+    if ((opts.__retry || 0) < 4) {
+      opts.__retry = (opts.__retry || 0) + 1;
+      const waitMs = Math.min(retryAfter, 30) * 1000 + 800;
+      console.log(
+        "  ⏳ Notion 限速（429）→ ★ 等 " + Math.ceil(waitMs / 1000) +
+        " 秒后重试（★ 第 " + opts.__retry + "/4 次 ★）"
+      );
+      await new Promise((r) => setTimeout(r, waitMs));
+      return callApi(method, endpoint, body, apiVersion, opts.__retry);
+    }
+    throw new Error(
+      "Notion 触发限速（429），已重试 " + opts.__retry + " 次仍失败"
+    );
   }
   if (!resp.ok) {
     let msg = text.slice(0, 400);
