@@ -118,6 +118,7 @@ const stat = {
   errors: [],      // ★ 出错的 ★
   subtasks: [],    // ★ 子任务同步的 ★
   skipped: [],     // ★ ★★ 【★ 2026-11-09 晚 新增：★ 跳过的（★ 如「属性已删」★）★★
+  pairKeys: [],    // ★ ★★★★ 【★ 2026-11-10 诊断：★ 配对用的 key（★ 排查基线分裂 ★）★★★ ★
   matched: 0,      // ★ 配对成功的 ★
   totalNotion: 0,
   totalTodo: 0,
@@ -451,6 +452,7 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
 
   const pairs = [];
   const usedTodo = new Set();
+
 
   // ══════════════════════════════════════════════════════════
   //  ★★★ 【★ 2026-11-09 重排配对顺序 ★】★★
@@ -1531,6 +1533,10 @@ async function runSync(pairs, todoCtx, baseline) {
       // ★   否则基线永远慢一拍，★ 下次会误判「对方又改了」→ ★ 反复乱推 ★★
       if (!DRY) {
         const final = m.final || {};
+        // ★ ★★ 【★ 2026-11-10 诊断：★ 记下这条用的 key ★】★★
+        if (process.env.TODO_DEBUG_CAT === "1") {
+          stat.pairKeys.push({ title: title, key: m.key, matchedBy: pair.matchedBy || "-" });
+        }
         const nState = {
           title: m.pullProps.title ? title : pair.notion.title,
           status: pair.notion.status,
