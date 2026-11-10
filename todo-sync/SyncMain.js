@@ -1675,29 +1675,52 @@ async function handleDeletedInNotion(deletedList, todoCtx) {
 async function handleDeletedInTodo(deletedList) {
   if (!deletedList || !deletedList.length) return 0;
   let n = 0;
+  // ★ ★★★★ 【★ 2026-11-10 改：★ To Do 删除 → Notion 侧【同步删除】★★★★ ★
+  // ★ ★★ 用户诉求（★ 2026-11-10 ★）：★「需要能同步删除」★★
+  // ★ ★★
+  // ★ ★★ 原来：★ 只把 Notion 状态标成「完成」★★ → ★ 页面还在 ★ → ★ 不算删除 ★★
+  // ★ ★★
+  // ★ ★★ 现在：★ 按配置执行【归档】或【真删】★★
+  // ★ ★★   · archive（★ 默认 ★）→ ★ Notion 页面归档（★ 可在回收站找回 ★）
+  // ★ ★★   · delete              → ★ Notion 页面移到回收站（★ 彻底移除 ★）
+  // ★ ★★
+  // ★ ★★ ★ 安全保证（★ 沿用已有的多重确认 ★）：★★
+  // ★ ★★   · deletedList 本身【已经过连续多轮确认】才传进来 ★
+  // ★ ★★   · 归档优先（★ 可撤销 ★）
+  const mode = String(cfg.todoDeletedAction || "archive").toLowerCase();
   for (const d of deletedList) {
     const title = d.title || "(无标题)";
     if (DRY) {
       stat.deleted.push({
         title,
-        action: "To Do 已删除 → Notion 标为完成（干跑）",
+        action:
+          "To Do 已删除 → Notion " +
+          (mode === "delete" ? "删除（干跑）" : "归档（干跑）"),
       });
       n++;
       continue;
     }
     try {
-      await nc.updatePage(d.page.id, filterProps({
-        [C.FIELD_MAP.status.notion]: { status: { name: "完成" } },
-      }));
-      stat.deleted.push({
-        title,
-        action: "To Do 已删除 → Notion 标为完成",
-      });
+      if (mode === "delete") {
+        // ★ 真删（★ Notion 会把页面移到回收站，★ 30 天内可恢复 ★）★★
+        await nc.archivePage(d.page.id, true);
+        stat.deleted.push({
+          title,
+          action: "To Do 已删除 → Notion 页面已删除（★ 回收站 30 天可恢复 ★）",
+        });
+      } else {
+        // ★ 归档（★ 默认 ★ 更安全 ★）
+        await nc.archivePage(d.page.id, false);
+        stat.deleted.push({
+          title,
+          action: "To Do 已删除 → Notion 页面已归档（★ 可在回收站找回 ★）",
+        });
+      }
       n++;
     } catch (e) {
       stat.errors.push({
         title,
-        msg: "标记删除失败：" + String(e.message).slice(0, 140),
+        msg: "删除同步失败：" + String(e.message).slice(0, 140),
       });
     }
   }
@@ -1816,19 +1839,49 @@ async function relocateAll(notionRows, todoCtx, baseline) {
     const curTask = todoIdOfPage
       ? allTodoTasks.find((t) => t.id === todoIdOfPage)
       : null;
-    if (curTask) {
-      const baseEntry = baseline ? C.getBaseline(baseline, curTask.id) : null;
-        const verdict = C.resolveCategoryChange({
-        todoList: curTask._list || "",
+    // ★ ★★★★ 【★ 2026-11-10 修：★ curTask 找不到时【按标题回退】★★★★ ★
+    // ★ ★★ 背景（★ 实测踩到 ★）：★★
+    // ★ ★★   To Do 任务 ID 会随【所在列表】变化（★ 拖动列表 → ID 变 ★）★★
+    // ★ ★★   ⇒ ★ 用户拖动后 ★ Notion 存的还是【旧 ID】★★
+    // ★ ★★   ⇒ ★ allTodoTasks.find(t => t.id === 旧ID) → ★ 找不到 → ★ curTask=null ★★
+    // ★ ★★   ⇒ ★ 整条裁决【被跳过】★★ → ★ 归位轮按 Notion 类别【搬回去】★★
+    // ★ ★★   ⇒ ★★ 「移了又回来」★★★★ ★
+    // ★ ★★ 修法：★ 按【标题】找同名任务 ★（★ 排除已完成的 ★）★★
+    let curTaskByTitle = null;
+    if (!curTask) {
+      const sameTitle = allTodoTasks.filter(
+        (t) => C.norm(t.title) === C.norm(title) && t.status !== "completed"
+      );
+      if (sameTitle.length) {
+        // ★ 取【最近修改】的那条（★ 与主同步的 idRetargeted 逻辑一致 ★）★★
+        sameTitle.sort((a, b) =>
+          String(b.lastModifiedDateTime || "").localeCompare(
+            String(a.lastModifiedDateTime || "")
+          )
+        );
+        curTaskByTitle = sameTitle[0];
+      }
+    }
+    const taskForVerdict = curTask || curTaskByTitle;
+
+    if (taskForVerdict) {
+      // ★ ★★ 基线查找：★ 先按 To Do ID，★ 找不到再按 Notion 页面 ID（pid）★★
+      // ★ ★★ ★ pid 不会随列表变化 ★ → ★ 拖动后证据不丢 ★★
+      const baseEntry = baseline
+        ? C.getBaselineAny(baseline, taskForVerdict.id, page.id)
+        : null;
+      const verdict = C.resolveCategoryChange({
+        todoList: taskForVerdict._list || "",
         notionCat: cat || "",
         base: baseEntry,
-        todoTime: Date.parse(curTask.lastModifiedDateTime || 0),
+        todoTime: Date.parse(taskForVerdict.lastModifiedDateTime || 0),
         notionTime: Date.parse(page.last_edited_time || 0),
       });
       // ★ ★★★ 【★ 2026-11-10 诊断：★ 打印裁决明细（★ 只看，★ 不改行为 ★）★★★ ★
       if (process.env.TODO_DEBUG_CAT === "1") {
         log("  ◇ 裁决「" + title.slice(0, 16) + "」" +
-          " | ToDo侧=" + C.stripEmoji(curTask._list || "") +
+          " | ToDo侧=" + C.stripEmoji(taskForVerdict._list || "") +
+          (curTaskByTitle ? "（★ 按标题回退 ★）" : "") +
           " | 基线tl=" + JSON.stringify(baseEntry ? baseEntry.tl : null) +
           " nc=" + JSON.stringify(baseEntry ? baseEntry.nc : null) +
           " | Notion类别=" + cat +
@@ -1837,14 +1890,14 @@ async function relocateAll(notionRows, todoCtx, baseline) {
       if (verdict.action === "pull-cat") {
         // ★ ★★ 用户在 To Do 改了分类 → ★ 把 Notion 的「类别」同步过去 ★★
         // ★ ★★ ⇒ ★ 下一轮 Notion 类别也对了 → ★ 不会再被拉回来 ★★
-        const newCatName = C.categoryOfList(map || {}, curTask._list || "");
+        const newCatName = C.categoryOfList(map || {}, taskForVerdict._list || "");
         const newCatId = newCatName ? catCache.nameToId[newCatName] : "";
         if (newCatId) {
           if (DRY) {
             stat.moved.push({
               title,
               action:
-                "★ 用户在 To Do 移到「" + (curTask._list || "") +
+                "★ 用户在 To Do 移到「" + (taskForVerdict._list || "") +
                 "」★ → ★ 应写回 Notion 类别「" + newCatName + "」（干跑）",
             });
           } else {
@@ -1864,7 +1917,7 @@ async function relocateAll(notionRows, todoCtx, baseline) {
             stat.moved.push({
               title,
               action:
-                "★ 用户在 To Do 移到「" + (curTask._list || "") +
+                "★ 用户在 To Do 移到「" + (taskForVerdict._list || "") +
                 "」★ → ★ 已写回 Notion 类别「" + newCatName + "」",
             });
             moved++;
@@ -1874,9 +1927,9 @@ async function relocateAll(notionRows, todoCtx, baseline) {
           // ★ ★★ ★ tl = 现在它在哪个列表 ★★ nc = 现在 Notion 的类别 ★★
           // ★ ★★ ★ 不更新 → ★ 下一轮又拿【旧证据】判 → ★ 反复裁决 ★★
           if (baseline) {
-            const be = C.getBaseline(baseline, curTask.id);
+            const be = C.getBaselineAny(baseline, taskForVerdict.id, page.id);
             if (be) {
-              be.tl = C.stripEmoji(curTask._list || "");
+              be.tl = C.stripEmoji(taskForVerdict._list || "");
               be.nc = newCatName || cat || "";
               be.u = Date.now();
             }
