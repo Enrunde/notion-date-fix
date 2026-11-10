@@ -396,6 +396,7 @@ async function updatePage(pageId, properties) {
   return callApi("PATCH", "pages/" + pageId, { properties: properties });
 }
 
+
 /** 追加子块 */
 async function appendBlock(pageId, blocks) {
   return callApi("PATCH", "blocks/" + pageId + "/children", { children: blocks });
@@ -449,9 +450,22 @@ async function getPage(pageId) {
   return callApi("GET", "pages/" + pageId);
 }
 
-/** 归档（删除）页面 */
-async function archivePage(pageId) {
-  return callApi("PATCH", "pages/" + pageId, { archived: true });
+/**
+ * ★ 归档（删除）页面 ★
+ *
+ * ★ ★★ 【★ 2026-11-10 改：★ 加 API 版本参数 + 支持回收站 ★】★★
+ * ★ ★★ 原因（★ 实测踩到 ★）：★★
+ * ★ ★★   · 默认版本调 pages/{id} → ★ 400 Invalid request URL ★★
+ * ★ ★★   · 归档要用 2025-09-03 版本才生效 ★★
+ * ★ ★★
+ * ★ ★★ @param pageId 页面 ID
+ * ★ ★★ @param trash   true = 移到回收站（★ 彻底移除 ★）
+ * ★ ★★                false = 归档（★ 默认 ★ 更安全，★ 可恢复 ★）
+ */
+async function archivePage(pageId, trash) {
+  const body = { archived: true };
+  if (trash) body.in_trash = true;
+  return callApi("PATCH", "pages/" + pageId, body, API_VERSION_V2);
 }
 
 /** 搜索 */
