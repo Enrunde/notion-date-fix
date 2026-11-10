@@ -1604,6 +1604,12 @@ async function runSync(pairs, todoCtx, baseline) {
           // ★ ★★ ⇒ ★ tl / nc 只能由【归位轮】在【裁决完之后】写 ★★
           // ★ ★★ ⇒ ★ 这里【不传】→ ★ setBaseline 会自动保留【上一轮的值】★★★★ ★
         });
+        // ★ ★★★★ 【★ 2026-11-10 诊断：★ 确认 runSync 有没有冲掉 tl/nc ★】★★★ ★
+        if (process.env.TODO_DEBUG_CAT === "1") {
+          const dbg = baseline[m.key];
+          log("  · 主同步写基线后「" + title.slice(0, 14) + "」tl=" +
+            JSON.stringify(dbg && dbg.tl) + " nc=" + JSON.stringify(dbg && dbg.nc));
+        }
       }
     } catch (e) {
       stat.errors.push({ title, msg: String(e.message).slice(0, 160) });
@@ -1816,6 +1822,15 @@ async function relocateAll(notionRows, todoCtx, baseline) {
         todoTime: Date.parse(curTask.lastModifiedDateTime || 0),
         notionTime: Date.parse(page.last_edited_time || 0),
       });
+      // ★ ★★★ 【★ 2026-11-10 诊断：★ 打印裁决明细（★ 只看，★ 不改行为 ★）★★★ ★
+      if (process.env.TODO_DEBUG_CAT === "1") {
+        log("  ◇ 裁决「" + title.slice(0, 16) + "」" +
+          " | ToDo侧=" + C.stripEmoji(curTask._list || "") +
+          " | 基线tl=" + JSON.stringify(baseEntry ? baseEntry.tl : null) +
+          " nc=" + JSON.stringify(baseEntry ? baseEntry.nc : null) +
+          " | Notion类别=" + cat +
+          " → " + verdict.action + "（" + verdict.reason + "）");
+      }
       if (verdict.action === "pull-cat") {
         // ★ ★★ 用户在 To Do 改了分类 → ★ 把 Notion 的「类别」同步过去 ★★
         // ★ ★★ ⇒ ★ 下一轮 Notion 类别也对了 → ★ 不会再被拉回来 ★★
@@ -1830,9 +1845,18 @@ async function relocateAll(notionRows, todoCtx, baseline) {
                 "」★ → ★ 应写回 Notion 类别「" + newCatName + "」（干跑）",
             });
           } else {
+            // ★ ★★★★ 【★ 2026-11-10 修：★ 写回类别时【保留你的其它类别】★★★ ★
+            // ★ ★★ 背景（★ 用户 2026-11-10 指出 ★）：★★
+            // ★ ★★   Notion 一个任务可以设【多个类别】★ 而 To Do 只能选【一个分类】★★
+            // ★ ★★   ★ Notion 写 relation 是【整组替换】★★
+            // ★ ★★   ★ 原来 `relation: [{id:newCatId}]` → ★ 你设的其它类别【全被抹掉】★★
+            // ★ ★★ ⇒ ★ 改成：★ 保留其它类别 ★ 只替换【映射到 To Do 列表的那个】★★
+            const curCatIds = C.readNotionProp(pr, "类别") || [];
+            const oldCatId = catCache.nameToId[cat] || "";
+            const mergedIds = C.mergeCategoryIds(curCatIds, newCatId, oldCatId);
             await nc.updatePage(
               page.id,
-              filterProps({ "类别": { relation: [{ id: newCatId }] } })
+              filterProps({ "类别": { relation: mergedIds.map((id) => ({ id })) } })
             );
             stat.moved.push({
               title,
@@ -1892,10 +1916,19 @@ async function relocateAll(notionRows, todoCtx, baseline) {
       // ★ ★★★★ 【★ 2026-11-10 新增：★ 已在正确位置 → ★ 刷新基线的 tl / nc ★】★★★ ★
       // ★ ★★ ★ 不刷新 → ★ 下一轮拿【旧 tl】当证据 ★→ ★ 误判成「用户在 To Do 改了」★★
       // ★ ★★ ★ ⇒ ★ 白白把 Notion 类别改回去 ★★★★ ★
+      // ★ ★★★★ 【★ 2026-11-10 修（★ 「移了又回来」的真正根因 ★）：★★ ★★
+      // ★ ★★ ★ tl 必须写【任务【实际】所在的列表】★ ★ 而不是【目标列表 wantKey】★★
+      // ★ ★★ ★ ★ 原来写 wantKey（★ 按 Notion 类别算出来的 ★）★★
+      // ★ ★★ ★ ★ → ★ 任务被拖到别的列表时 ★ tl 被写成【它【应该】在的列表】★★
+      // ★ ★★ ★ ★ → ★ 【证据被污染】★★ → ★ 下一轮判成「两边都没变」★★
+      // ★ ★★ ★ ★ → ★ 于是照旧按 Notion 类别【搬回去】★★ → ★ ★「移了又回来」★★★ ★★
+      // ★ ★★ ★ ★ ⇒ ★ tl = 实际位置 ★ nc = Notion 现在的类别 ★★
       if (baseline && todoId) {
         const nb = C.getBaseline(baseline, todoId);
         if (nb) {
-          nb.tl = C.stripEmoji(wantKey);
+          // ★ ★★ 实际所在列表：★ 用 target._list（★ 它确实在那个列表里 ★）★★
+          // ★ ★★ 找不到就退回 wantKey（★ 至少不是错的证据 ★）★★
+          nb.tl = C.stripEmoji(target._list || wantKey || "");
           nb.nc = cat || "";
           nb.u = Date.now();
         }
