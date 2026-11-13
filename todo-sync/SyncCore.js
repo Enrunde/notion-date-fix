@@ -165,6 +165,13 @@ function loadBaseline(file) {
 }
 
 function saveBaseline(file, baseline) {
+  // ★ ★★ 【★ 2026-11-13 ★】：★ 闸门标记【绝不写进基线文件】★★
+  // ★ ★★ 理由：★ 它是【本轮临时状态】★★ ⇒ ★ 持久化会让下一轮误判 ★★ ★
+  if (baseline) {
+    delete baseline.__degraded;
+    delete baseline.__activeTodo;
+    delete baseline.__activeBase;
+  }
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(baseline, null, 2), "utf8");
@@ -275,6 +282,10 @@ function setBaseline(baseline, key, notionVal, todoVal, meta) {
     tl: (meta && meta.tl) || (prev && prev.tl) || "",
     nc: (meta && meta.nc) || (prev && prev.nc) || "",
     u: Date.now(),
+    // ★ ★★★ 【★ 2026-11-13 新增 ★】：★ miss = 【首次发现 To Do 侧读不到】的时间 ★★★ ★
+    // ★ ★★ 【★ 配对成功 ⇒ ★ 必须清空 ★】★★（★ 不然误删会延迟发生 ★）★★ ★
+    // ★ ★★ 这是 setBaseline 的【唯一职责点】★★ ⇒ ★ 4 个调用点自动都清 ★★ ★
+    miss: 0,
   };
 
   // ★ ★★★★ 【★ 2026-11-10 修：★ 删掉【同 pid 的旧 key】★★★★ ★
@@ -1210,19 +1221,93 @@ function mergeCategoryIds(currentIds, newCatId, oldCatId) {
  */
 const MISS_TOLERANCE_MS = 5 * 60 * 1000;   // ★ 5 分钟 ★
 
+/**
+ * ★ ★★★ 【★ 2026-11-13 重写：★ 真正的「连续多轮读不到」判据 ★】★★★ ★
+ *
+ * ★ ★★ 旧实现（★ 用 u 代理 ★）的致命缺陷（★ 实测取证 ★）：★★
+ * ★   · u = 【最后一次成功配对时间】★★，故障期间【整轮 exit 1 不写基线】⇒ ★ u 停在故障前 ★★
+ * ★   · 2026-11-13 Graph 断 11.5 小时 ⇒ ★ 恢复后第一轮 ★ ★ 任何被漏返的任务 ★★
+ * ★     ★ → now - u 远超 5 分钟 ⇒ ★★ 立刻判删除（★ 5 分钟容忍期完全失效 ★）★★★ ★
+ * ★   · 注释里写了 miss（★ 首次发现读不到的时间 ★）★ ★ 但【代码从未实现】★★ ★★
+ *
+ * ★ ★★ 新实现：★ miss 由 markMissing() 在【本轮真的读不到】时写入 ★★
+ * ★   · ★ 配对成功 ⇒ ★ setBaseline 把 miss 清成 0 ★★ ⇒ ★ 计数归零 ★★ ★
+ * ★   · ★ 只有【连续 5 分钟每轮都读不到】★ ★ 才判真删除 ★★★ ★
+ * ★   · ★ 故障期间根本没跑 ⇒ ★ miss 不会被写 ⇒ ★ 恢复后第一轮【不会】误删 ★★★ ★
+ *
+ * @returns {Boolean} 可以判「真删除」了吗
+ */
 function confirmDeleted(baseline, key, now) {
   if (!baseline) return false;
   const e = baseline[key];
   if (!e) return false;
-  // ★ ★★★ 【★ 2026-11-09 晚修：★ 改用基线条目的【u】字段 ★】★★★ ★
-  // ★ ★★ u = 【最后一次成功配对同步的时间】★★
-  // ★ ★★ ★ 读不到的任务【不会配对】→ ★ u 不会更新 ★ → ★ u 停在很久前 ★★★★
-  // ★ ★★ ★ ⇒ ★ u 距今超过容忍期 ★ ⇒ ★ 连续多轮都读不到 ★ ⇒ ★ 真删除 ★★
-  // ★ ★★ ★ 这个方案【天然持久化】★（★ 基线本来就会写回 Notion ★）★★
-  // ★ ★★ ★ 不需要额外字段，★ 也不会被 pruneBaseline 误删（★ 见下 ★）★★
-  const lastSync = e.u || 0;
-  if (!lastSync) return false;
-  return now - lastSync >= MISS_TOLERANCE_MS;
+
+  // ══════════════════════════════════════════════════════════════
+  // ★ ★★★ 【★ 2026-11-13：★ 熔断闸门【下沉到这里】★★】★★★ ★
+  // ══════════════════════════════════════════════════════════════
+  // ★ ★★ 为什么下沉（★ 这是用户说「看不懂」的第 4 点的最优解 ★）：★★
+  // ★   · 原来闸门只在 buildPairs 里 ⇒ ★ 归位轮那一处 confirmDeleted 【绕过闸门】★★ ★
+  // ★   · 4 个调用点分散 ⇒ ★ 以后再加调用点还会漏 ★★
+  // ★   · ⇒ ★★ 【★ 把闸门放进判据本身 ★】★★ ⇒ ★★ 所有调用点【自动受保护】★★★ ★★
+  // ★   · ★ 这正是「判据能失败 + 保护按字段精确」的做法 ★★
+  // ★
+  // ★ ★★ 闸门内容（★ 与 buildPairs 里那两道【完全一致】★★）：★★
+  // ★   ① 基线最新 u 距今 > 30 分钟 ⇒ ★ 同步链刚从长故障恢复 ⇒ ★ 证据不可信 ⇒ ★ 不删 ★★
+  // ★   ② 本轮 To Do 活跃数 < 基线活跃数一半（★ graphThinned 由调用方标记 ★）★ ⇒ ★ 不删 ★★
+  // ★
+  // ★ ★★ 【★ 注意 ★】：★ 这里【只读】★ ★ 不改 baseline ★★（★ 副作用留在 markMissing ★）★★
+  const BASELINE_FRESH_MS = 30 * 60 * 1000;
+  let newestU = 0;
+  for (const bk of Object.keys(baseline)) {
+    if (String(bk).indexOf("__") === 0) continue;   // ★ 跳过闸门标记 ★
+    const bu = (baseline[bk] && baseline[bk].u) || 0;
+    if (bu > newestU) newestU = bu;
+  }
+  if (!newestU || (now - newestU) > BASELINE_FRESH_MS) return false;
+  if (baseline.__degraded === true) return false;
+
+  const miss = e.miss || 0;
+  // ★ 没记过 miss ⇒ ★ 从【这一轮】才开始读不到 ⇒ ★ 【绝不】判删除 ★★
+  if (!miss) return false;
+  return now - miss >= MISS_TOLERANCE_MS;
+}
+
+/**
+ * ★ ★★★ 【★ 2026-11-13 ★】★ 让调用方把「Graph 读数骤降」标记进基线对象 ★
+ * ★ 用非条目键（★ 双下划线开头 ★）⇒ ★ 不会被 pruneBaseline 当条目清掉 ★★
+ */
+function setGraphDegraded(baseline, degraded, activeTodo, activeBase) {
+  if (!baseline) return;
+  if (degraded) {
+    baseline.__degraded = true;
+    baseline.__activeTodo = activeTodo || 0;
+    baseline.__activeBase = activeBase || 0;
+  } else {
+    delete baseline.__degraded;
+    delete baseline.__activeTodo;
+    delete baseline.__activeBase;
+  }
+}
+
+/**
+ * ★ ★★★ 【★ 2026-11-13 新增 ★】★ 记「本轮首次发现读不到」★★
+ * ★ 幂等：★ 已有 miss 就【不覆盖】★ ⇒ ★ 连续计时不被每轮重置 ★★
+ * @returns {Boolean} 是不是本轮第一次记
+ */
+function markMissing(baseline, key, now) {
+  if (!baseline) return false;
+  const e = baseline[key];
+  if (!e) return false;
+  if (e.miss) return false;      // ★ 已经在计时了 ⇒ ★ 别重置 ★★
+  e.miss = now || Date.now();
+  return true;
+}
+
+/** ★ 配对成功 ⇒ 清掉 miss（★ 独立导出，给不走 setBaseline 的路径用 ★）★ */
+function clearMissing(baseline, key) {
+  if (!baseline || !baseline[key]) return false;
+  baseline[key].miss = 0;
+  return true;
 }
 
 /**
@@ -1285,6 +1370,9 @@ module.exports = {
   same,
   merge3,
   confirmDeleted,
+  markMissing,
+  clearMissing,
+  setGraphDegraded,
   pruneBaseline,
   MISS_TOLERANCE_MS,
   readNotionProp,
