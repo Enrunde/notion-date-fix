@@ -206,6 +206,8 @@ function getBaseline(baseline, key) {
 function findBaselineByPid(baseline, pid) {
   if (!baseline || !pid) return null;
   for (const k of Object.keys(baseline)) {
+    // ★ ★★ 2026-11-14 修：★ 显式跳过 __ 标记（★ 不靠「布尔值没有 .pid」的巧合安全 ★）★★
+    if (String(k).indexOf("__") === 0) continue;
     const e = baseline[k];
     if (e && e.pid === pid) return { key: k, entry: e };
   }
@@ -1256,7 +1258,7 @@ function confirmDeleted(baseline, key, now) {
   // ★   ② 本轮 To Do 活跃数 < 基线活跃数一半（★ graphThinned 由调用方标记 ★）★ ⇒ ★ 不删 ★★
   // ★
   // ★ ★★ 【★ 注意 ★】：★ 这里【只读】★ ★ 不改 baseline ★★（★ 副作用留在 markMissing ★）★★
-  const BASELINE_FRESH_MS = 30 * 60 * 1000;
+  const BASELINE_FRESH_MS = 60 * 60 * 1000;
   let newestU = 0;
   for (const bk of Object.keys(baseline)) {
     if (String(bk).indexOf("__") === 0) continue;   // ★ 跳过闸门标记 ★
@@ -1316,12 +1318,21 @@ function clearMissing(baseline, key) {
  * @param liveIds    当前 To Do 侧还活着的 ID 集合
  * @returns {Number} 清掉几条
  */
-function pruneBaseline(baseline, liveIds, now) {
+function pruneBaseline(baseline, liveIds, now, livePageIds) {
   if (!baseline) return 0;
   let n = 0;
   for (const k of Object.keys(baseline)) {
+    // ★ ★★ 2026-11-14 修：★ 显式跳过 __ 标记（★ 不靠「布尔值没有 .t」的巧合安全 ★）★★
+    if (String(k).indexOf("__") === 0) continue;
     if (!baseline[k] || !baseline[k].t) continue;
     if (liveIds.has(k)) continue;
+    // ★ ★★★ 2026-11-14 修（★ P0 口径分裂 ★）：★ 别清掉【删除判据的证据】★★★ ★
+    // ★ ★★ 场景：★ 用户在 To Do 删了任务 → ★ Notion 页面还在 → ★ 删除同步全靠这条基线 ★
+    // ★ ★★ 若这里先把它清掉 → ★ markMissing / confirmDeleted 拿不到条目 ★
+    // ★ ★★ → ★ 永远判不出删除 → ★ 任务被拉回重建（★「删了又出来」★）★★★
+    // ★ ★★ 口径与删除判据统一：★ Notion 页还在 ⇒ 条目必须留着 ★★★
+    // ★ ★★ （★ To Do 侧还活着的条目 ★ 上面 liveIds 已跳过 ★ ⇒ 这里只管「To Do 侧已没了」★）★★
+    if (baseline[k].pid && livePageIds && livePageIds.has(baseline[k].pid)) continue;
     // ★ ★★★ 【★ 关键：★ 别删【最近同步过】的条目 ★】★★★ ★
     // ★ ★★ 它们的 u 用来判断「连续多轮读不到」★ ★（★ 删了就失去判据 ★）★★
     // ★ ★★ ★ 只清理【超过容忍期还没回来】的 → ★ 那才是真僵尸 ★★
