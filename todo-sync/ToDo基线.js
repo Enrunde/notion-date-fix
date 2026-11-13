@@ -96,7 +96,14 @@ function setBaseline(baseline, key, notionVals, todoVals, meta) {
  * @param {String} token
  */
 async function saveBaselineToNotion(baseline, api, dsId, token) {
-  const payload = JSON.stringify(baseline);
+  // ★ ★★ 【★ 2026-11-13 ★】：★ 闸门标记是【本轮临时状态】★★
+  // ★ ★★ 绝不写进 Notion 基线 ⇒ ★ 否则下一轮读到 __degraded=true ⇒ ★ 删除同步永久失效 ★★
+  const clean = {};
+  for (const k of Object.keys(baseline || {})) {
+    if (String(k).indexOf("__") === 0) continue;
+    clean[k] = baseline[k];
+  }
+  const payload = JSON.stringify(clean);
   // ★★★ Notion rich_text 单段上限 2000 字符 → 必须切片 ★★★
   const CHUNK = 1800;
   const chunks = [];
