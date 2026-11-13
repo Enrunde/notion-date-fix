@@ -421,6 +421,66 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
     byTitle.get(k).push(t);
   }
 
+  // ══════════════════════════════════════════════════════════════
+  // ★ ★★★ 【★ 2026-11-13 新增：★ 删除判定【熔断闸门】★★】★★★ ★
+  // ══════════════════════════════════════════════════════════════
+  // ★ ★★ 根因（★ 实测取证 ★）：★★
+  // ★   · C.confirmDeleted 用【基线的 u】（★ 最后一次成功配对时间 ★）★ 判断「连续多轮读不到」★★
+  // ★   · Graph 故障期间【整轮 exit 1】⇒ ★ 基线【根本不写】★★ ⇒ ★ u 停在故障前 ★★
+  // ★   · 2026-11-13 Graph 断了 11.5 小时 ⇒ ★ u 停在 11.5 小时前 ★★
+  // ★   · ⇒ ★★ 恢复后【第一轮】，★ 任何被 Graph 漏返的任务 ★★
+  // ★     ★ → now - u 远超 5 分钟 ⇒ ★ 5 分钟容忍期【完全失效】★★ ★
+  // ★     ★ → 【立刻】被判「用户删除」★ → ★ Notion 页被归档 ⇒ ★★ 批量误删 ★★★ ★★
+  // ★   · 注释里写的 miss（★ 首次发现读不到的时间 ★）★ 【代码从未实现】★★（★ 只存在于注释 ★）★★
+  // ★
+  // ★ ★★ 修法（★ 本闸门 ★）：★ 用【基线最新 u 距今多久】判断证据是否可信 ★★
+  // ★   · ★ 正常：★ 每 1~2 分钟一轮 ⇒ ★ 最新 u 很新鲜 ⇒ ★ 闸门放行 ★★
+  // ★   · ★ 长故障刚恢复：★ 最新 u 停在故障前 ⇒ ★ 【本轮禁止一切删除判定】★★ ★
+  // ★   · ★ 本轮仍正常配对/同步（★ 会刷新 u ★）★ ⇒ ★ 下一轮闸门自动解除 ★★ ★
+  // ★   · ★ ⇒ ★★ 【★ 只挡「删除」★ ★ 不挡「读/写/新建/配对」★★】★★（★ 同铁律：★ 保护按字段精确 ★）★★
+  // ★
+  // ★ ★★ 阈值：★ 30 分钟（★ 正常轮间隔 1~2 分钟 ⇒ ★ 30 分钟没成功 = 链路异常 ★）★★
+  const BASELINE_FRESH_MS = 30 * 60 * 1000;
+  let newestU = 0;
+  for (const bk of Object.keys(baseline || {})) {
+    const bu = (baseline[bk] && baseline[bk].u) || 0;
+    if (bu > newestU) newestU = bu;
+  }
+  // ══════════════════════════════════════════════════════════════
+  // ★ ★★★ 【★ 2026-11-13 第二道闸门：★ Graph 读数骤降 ★】★★★ ★
+  // ══════════════════════════════════════════════════════════════
+  // ★ ★★ 为什么需要第二道：★★ ★
+  // ★   · 第一道（★ 基线 u 过期 ★）★ 只挡【长故障刚恢复】那一轮 ★★
+  // ★   · 但【基线 u 是新鲜的】时，★ Graph 仍可能【单轮漏返一批任务】★★ ★
+  // ★   · ★ 尤其【唯一标题】的任务：★ 今早的「同名 + 同日期」修复【保护不到】★★ ★
+  // ★     ★ ⇒ ★ To Do 里一个同名都没有 ⇒ ★ allSameTitle = 0 ⇒ ★ 直接落到 confirmDeleted ★★ ★
+  // ★   · ★ 实测：★ 「看《缠论概念梳理》视频」就是【唯一标题】★★（★ 用户报告短暂显示后消失 ★）★★
+  // ★ ★★ 判据：★ 本轮 To Do 读到的【活跃任务数】相对基线活跃数【骤降】⇒ ★ 数据不全 ★★
+  // ★   · ★ To Do 里活跃任务【本来就不多】（★ 810 条里绝大多数是已完成历史 ★）★★
+  // ★   · ★ ⇒ ★ 用【活跃数】而不是【总数】★ ★ 才能看出漏返 ★★★ ★
+  // ★   · ★ 骤降阈值 50%：★ 少于基线活跃数的一半 ⇒ ★ 判 Graph 漏返 ⇒ ★ 熔断 ★★ ★
+  const activeTodoCount = todoTasks.filter((t) => t.status !== "completed").length;
+  const activeBaseCount = Object.keys(baseline || {}).filter((bk) => {
+    const bt = baseline[bk] && baseline[bk].t;
+    return bt && (bt.status === "notStarted" || bt.status === "inProgress");
+  }).length;
+  const graphThinned = activeBaseCount >= 4 &&
+                       activeTodoCount < Math.ceil(activeBaseCount * 0.5);
+  if (graphThinned) {
+    log("  ⛔ 【删除判定熔断②】★ Graph 读数骤降：★ 本轮活跃 " + activeTodoCount +
+        " 条 vs 基线活跃 " + activeBaseCount + " 条 ★ ⇒ ★ 疑似 Graph 漏返 ★");
+    log("     ⇒ ★ 本轮【禁止一切删除判定】★★（★ 保护唯一标题任务 ★）★★");
+  }
+
+  const graphDegraded = (!newestU || (Date.now() - newestU) > BASELINE_FRESH_MS) || graphThinned;
+  if (graphDegraded) {
+    log("  ⛔ 【删除判定熔断】★ 基线最新 u 距今 " +
+        (newestU ? Math.round((Date.now() - newestU) / 60000) + " 分钟" : "无记录") +
+        " ⇒ ★ 同步链刚从长故障恢复 / 或基线读不出来 ★");
+    log("     ⇒ ★ 本轮【禁止一切删除判定】★★（★ 但正常配对与同步照做 ★）★★");
+    log("     ⇒ ★ 下一轮 u 刷新后自动解除 ★（★ 防恢复后第一轮批量误删 ★）★★");
+  }
+
   // ★ ★★★ 【★ 2026-11-09 新增：★ Notion 侧的【标题+类别】索引 ★】★★★ ★
   // ★ ★ 用途：★ 第四轮拉回时判断「Notion 是不是已经有这条了」★★
   // ★ ★ ★ 必须用【全部】Notion 页面（含已完成），★ 否则会重复拉 ★★
@@ -624,6 +684,12 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
       gone.push({ key: key, title: (b.n && b.n.title) || "" });
     }
     for (const g of gone) {
+      // ★ ★★★ 【★ 2026-11-13 熔断 ★】★★ ★
+      // ★ ★ 基线证据不可信（★ 长故障刚恢复 ★）⇒ ★ 【绝不】删 To Do 侧任何任务 ★★ ★
+      if (graphDegraded) {
+        log("    → ⛔ 熔断拦下：★ 本轮不删 To Do 任务：" + g.title);
+        continue;
+      }
       // ★ ④ 同名页面在 Notion 还有吗？★ 有 → ★ 可能是【改名/移动】★★
       const sameTitleLive = (notionRows || []).filter(
         (p) => C.norm(C.readNotionProp(p.properties || {}, "任务") || "") ===
@@ -684,6 +750,13 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
     // ★   ③ 【基线里确实有这条】（★ 从没配对过的页面不该被判删除 ★）★★
     // ★ ★★ ★⇒ ★ 任一条件不满足 → ★ 一律当作【正常任务】★ → ★ 绝不误伤 ★★★★
     if (n.todoId && !todoIdsAll.has(n.todoId)) {
+      // ★ ★★★ 【★ 2026-11-13 熔断 ★】★★ ★
+      // ★ ★ 这是 2026-11-13「iPhone 16 / Pura80 被误归档」的【同一条路径】★★ ★
+      // ★ ★ 基线证据不可信 ⇒ ★ 【绝不】归档 Notion 页 ★★ ⇒ ★ 任务不会从待办清单消失 ★★ ★
+      if (graphDegraded) {
+        log("    → ⛔ 熔断拦下：★ 本轮不归档 Notion 页：" + n.title);
+        continue;
+      }
       // ★ ★★ 【★ 2026-11-10 诊断保留 ★】★★ ★
       // ★ 作用：★ 删除判据卡住时，★ 一眼看出卡在哪一步 ★★★★
       log("  → ◇ 候选（★ Notion 有 ID ★ To Do 找不到 ★）：" + n.title);
@@ -868,6 +941,8 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
     pairs: pairs,
     deletedInTodo: deletedInTodo,
     deletedInNotion: deletedInNotion,
+    // ★ ★★ 【★ 2026-11-13 ★】：★ 让主同步知道本轮删除判定被熔断 ★★
+    graphDegraded: graphDegraded,
     pendingDeletedInNotion: pendingDeletedInNotion,
   };
 }
