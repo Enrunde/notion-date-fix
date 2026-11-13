@@ -473,6 +473,11 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
   }
 
   const graphDegraded = (!newestU || (Date.now() - newestU) > BASELINE_FRESH_MS) || graphThinned;
+  // ★ ★★★ 【★ 2026-11-13：★ 把闸门【标记进基线对象】★★】★★★ ★
+  // ★ ★★ 目的：★ confirmDeleted 内部已下沉了闸门 ★ ★ 会读 baseline.__degraded ★★
+  // ★ ★★ ⇒ ★★ 【★ 归位轮那处调用也自动受保护 ★】★★（★ 不用在每处重复写闸门 ★）★★ ★
+  // ★ ★★ 记忆铁律：★ 「判据能失败」+「保护按字段精确」★★ ⇒ ★ 集中一处 ★★ ★
+  C.setGraphDegraded(baseline, graphDegraded, activeTodoCount, activeBaseCount);
   if (graphDegraded) {
     log("  ⛔ 【删除判定熔断】★ 基线最新 u 距今 " +
         (newestU ? Math.round((Date.now() - newestU) / 60000) + " 分钟" : "无记录") +
@@ -705,6 +710,9 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
       // ★ ★★ ⇒ ★ 立即加入【待删名单】（★ 用于阻止拉回 ★）★★
       // ★ ★★ ★ 但【真正删除】仍要等 5 分钟确认（★ 防 Notion 漏返 ★）★★
       pendingDeletedInNotion.push(g);
+      // ★ ★★★ 【★ 2026-11-13 ★】：★ 先记「本轮首次读不到」★ ★ 再判连续时长 ★★ ★
+      // ★ ★★ 不 mark ⇒ ★ confirmDeleted 永远 false ⇒ ★ 删除同步彻底失效 ★★★ ★★
+      C.markMissing(baseline, g.key, Date.now());
       // ★ ③ 连续多轮确认 → ★ 才真正执行删除 ★
       if (!C.confirmDeleted(baseline, g.key, Date.now())) continue;
       deletedInNotion.push(g);
@@ -792,14 +800,24 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
           // ★ 同名同日期还在 ★ → ★ 可能是【改名】或【Graph 漏返】★ → ★ 【绝不判删除】★★
           continue;
         }
-        // ★ ★★ 【★ 同名但【日期不同】⇒ ★ 【绝不判删除】★★
-        // ★ ★★ 理由：★ 自动生成的每日提醒 ★ 同名不同日期是【正常形态】★★
-        // ★ ★★   ★ ⇒ ★ 「同名」本身【不能】当「这条还在」的证据 ★★ ★★
-        // ★ ★★   ★ ⇒ ★ 一旦按「同名」判删除 ⇒ ★ ★ 昨天那条会把今天这条误杀 ★★★ ★★
-        // ★ ★★ ★ ⇒ ★★ 这里【一律不判删除】★★（★ 宁可漏删也不误删 ★）★★
-        log("    → 拦下：★ 有同名任务但【日期不同】（★ 自动生成的每日提醒 ★）" +
-            " ⇒ ★ 不判删除 ★");
-        continue;
+        // ══════════════════════════════════════════════════════════
+        // ★ ★★★ 【★ 2026-11-13 晚 重写 ★】：★ 解决「同名不同日期必然重复生成」★★★ ★
+        // ══════════════════════════════════════════════════════════
+        // ★ ★★ 用户定案：★ 「因日期不同而重复生成任务是【必然情况】」★★ ★
+        // ★ ★★ 早上一刀切「同名不同日期 ⇒ 一律不判删除」的毛病：★★
+        // ★   ★ ⇒ ★★ 真删除【永远同步不过来】★★（★ 漏删 ★）★★ ⇒ ★ 影响正常使用 ★★
+        // ★ ★★ 历史定案（★ 2026-11-09-todo-notion-2.md:55 ★）：★★
+        // ★   ★★ 「同标题 + 同一天 → 真重复 → 删；★ 同标题不同天 → 历史 → 保留」★★ ★★
+        // ★ ★★ 本修法（★ 精确按日期配对，★ 不搞一刀切 ★）：★★
+        // ★   ① 同名 + 同日期还在 ⇒ ★ 上面【已拦下】★★（★ 防 Graph 漏返 / 防改名 ★）★★
+        // ★   ② 同名 + 不同日期 ⇒ ★★ 昨天的条目【不遮住】今天的 ★★
+        // ★      ★ ⇒ ★ 【继续往下走】★ ★ 交给 ③④（★ 基线 + 连续 5 分钟 miss ★）★ 精确裁决 ★★
+        // ★      ★ ⇒ ★★ 真删除【照样同步】，★ 误伤【被 miss 挡住】★★ ★★
+        // ★   ③ 唯一标题（★ 一个同名都没有 ★）⇒ ★ 走下面的闸门② + miss ★★
+        // ★ ★★ 关键：★ 闸门②（★ Graph 读数骤降 ★）★ 与 miss（★ 连续多轮 ★）★ 是双保险 ★★
+        // ★ ★★   ★ ⇒ ★★ 既解决必然重复，★ 又不影响正常使用 ★★★ ★★
+        log("    → ★ 同名但【日期不同】（★ 每日自动生成 ★）⇒ ★ 不按同名拦下，" +
+            "交给「基线 + 连续确认」精确裁决 ★");
       }
       // ★ ★★ 【★ 到这里 = To Do 里【一个同名都没有】★★ ⇒ ★ 才可能真被删了 ★★
       // ★ ★★   ★ ★ 但仍要过 ③④ 两关（基线 + 连续多轮）★★ ★★
@@ -815,12 +833,14 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
         continue;
       }
       // ★ ★★★★ ④ 【连续多轮】确认（★ 根治 Graph 偶发漏返 ★）★★★★ ★
-      // ★ ★★ 第一次发现读不到 → ★ 只记录时间，★ 【不动作】★★
+      // ★ ★★★ 【★ 2026-11-13 重写 ★】：★ 用【真正的 miss】★ ★ 不再用 u 代理 ★★ ★
+      // ★ ★★ 第一次发现读不到 → ★ markMissing 记时间，★ 【不动作】★★ ★
       // ★ ★★ 连续 5 分钟以上还读不到 → ★ 才判真删除 ★★
+      C.markMissing(baseline, n.todoId, Date.now());
       if (!C.confirmDeleted(baseline, n.todoId, Date.now())) {
         const e0 = C.getBaseline(baseline, n.todoId);
         log("  → ★ 疑似删除但未满 5 分钟：" + n.title +
-          "（★ 基线 u 距今 " + Math.round((Date.now() - ((e0 && e0.u) || 0)) / 1000) + " 秒 ★）");
+          "（★ 已读不到 " + Math.round((Date.now() - ((e0 && e0.miss) || 0)) / 1000) + " 秒 ★）");
         continue;
       }
       // ★ ★★ 四重确认通过 → ★ 确实是用户删除了 ★★
@@ -2150,6 +2170,8 @@ async function relocateAll(notionRows, todoCtx, baseline) {
             continue;
           }
           // ★ ★★★★ 保护 4：★ 【连续多轮】确认 ★★★★ ★
+          // ★ ★★ 【★ 2026-11-13 ★】：★ 先 mark 再判（★ 与上面两处一致 ★）★★
+          C.markMissing(baseline, pageTodoId, Date.now());
           if (!C.confirmDeleted(baseline, pageTodoId, Date.now())) {
             continue;
           }
