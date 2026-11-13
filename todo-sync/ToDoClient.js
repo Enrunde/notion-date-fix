@@ -79,6 +79,13 @@ class TodoClient {
    */
   _req(method, apiPath, body, retry) {
     const self = this;
+    // ★ ★★★ 【★ 2026-11-14 修：★ 401 分支与 5xx 重试的 retry 口径统一 ★】★★★ ★
+    // ★ ★★ 原来：★ 401 分支判 `!retry` ★ ★ 而 5xx 重试传的是对象 {transient:n}（★ 真值 ★）★★
+    // ★ ★★   ⇒ ★ 5xx 重试途中遇到 401 ⇒ ★ 不续期 token ⇒ ★ 整轮失败 ★★★ ★
+    // ★ ★★ 现在：★ 用 authRetried 单独标记「是否已续期过」★★ ★ 与 transient 次数互不干扰 ★★
+    // ★ ★★ （★ retry === true 是旧调用点 ★ → ★ 也视为已续期 ★）★★
+    const authRetried = retry === true || (retry && retry.authRetried === true);
+    const attempt = retry && retry.transient ? retry.transient : 0;
     return new Promise((resolve, reject) => {
       const c = self._load();
       const u = new URL(GRAPH + apiPath);
@@ -110,10 +117,15 @@ class TodoClient {
               /* 空响应（204）*/
             }
             // ★ 401 → 续期后重试一次 ★
-            if (res.statusCode === 401 && !retry) {
+            // ★ ★★ 2026-11-14 修：★ 判据从 !retry 改成 !authRetried ★
+            // ★ ★★ 原因：★ 5xx 重试传的是对象（真值）★ → ★ 原来的 !retry 会漏掉 ★★
+            if (res.statusCode === 401 && !authRetried) {
               try {
                 await self.refresh();
-                return resolve(await self._req(method, apiPath, body, true));
+                return resolve(await self._req(method, apiPath, body, {
+                  transient: attempt,
+                  authRetried: true,
+                }));
               } catch (e) {
                 return reject(e);
               }
@@ -126,7 +138,6 @@ class TodoClient {
               // ★ ★★ 判据：★ 5xx（★ 502/503/504 ★）与 429（★ 限流 ★）★ 都是【可重试】的 ★★
               // ★ ★★   ★ ★ 4xx（★ 400/401/403/404 ★）★ 是【请求本身有问题】⇒ ★ 不重试 ★★
               const transient = res.statusCode >= 500 || res.statusCode === 429;
-              const attempt = retry && retry.transient ? retry.transient : 0;
               // ★ ★★ 【★ 2026-11-13 调 ★】：★ 最多重试 3 次（★ 不是 4 ★）★★
               // ★ ★★   ★ 退避 2s → 4s → 8s（★ 累计 14s ★）★★
               // ★ ★★   ★ ★ 理由：★ 每轮整体耗时【必须】压住 ★ ★
@@ -143,6 +154,7 @@ class TodoClient {
                 try {
                   resolve(await self._req(method, apiPath, body, {
                     transient: attempt + 1,
+                    authRetried: authRetried,
                   }));
                 } catch (e) {
                   reject(e);
@@ -158,7 +170,7 @@ class TodoClient {
       // ★ ★★★ 【★ 2026-11-13 新增：★ 网络错误也走退避重试 ★】★★★ ★
       // ★ ★★ 理由：★ 502 有时表现为连接被重置 / socket hang up ★★
       // ★ ★★   ★ ⇒ ★ 不重试 ⇒ ★ 整轮失败 ⇒ ★ 自续链继续撞墙 ★★★ ★★
-      const attempt = retry && retry.transient ? retry.transient : 0;
+      // ★ ★★ 2026-11-14 修：★ attempt / authRetried 已在 _req 开头算好 ★（★ 不在此重复取 ★）★★
       const retryOrFail = async (label) => {
         if (attempt < 3) {
           const waitMs = Math.min(2000 * Math.pow(2, attempt), 8000);
@@ -168,7 +180,10 @@ class TodoClient {
           );
           await new Promise((r) => setTimeout(r, waitMs));
           try {
-            resolve(await self._req(method, apiPath, body, { transient: attempt + 1 }));
+            resolve(await self._req(method, apiPath, body, {
+              transient: attempt + 1,
+              authRetried: authRetried,
+            }));
           } catch (e) {
             reject(e);
           }
