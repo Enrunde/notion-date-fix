@@ -440,9 +440,11 @@ function buildPairs(notionRows, todoTasks, mainListName, allNotionRows, baseline
   // ★   · ★ ⇒ ★★ 【★ 只挡「删除」★ ★ 不挡「读/写/新建/配对」★★】★★（★ 同铁律：★ 保护按字段精确 ★）★★
   // ★
   // ★ ★★ 阈值：★ 30 分钟（★ 正常轮间隔 1~2 分钟 ⇒ ★ 30 分钟没成功 = 链路异常 ★）★★
-  const BASELINE_FRESH_MS = 30 * 60 * 1000;
+  const BASELINE_FRESH_MS = 60 * 60 * 1000;
   let newestU = 0;
   for (const bk of Object.keys(baseline || {})) {
+    // ★ ★★ 2026-11-14 修：★ 跳过 __ 闸门标记（★ 与 SyncCore 口径一致 ★）★★
+    if (String(bk).indexOf("__") === 0) continue;
     const bu = (baseline[bk] && baseline[bk].u) || 0;
     if (bu > newestU) newestU = bu;
   }
@@ -1451,6 +1453,18 @@ async function loadBaselineSmart() {
     );
     if (fromNotion && Object.keys(fromNotion).length) {
       log("  → 基线来自 Notion（★ 本地/云端一致 ★）：" + Object.keys(fromNotion).length + " 条");
+      // ★ ★★★ 【★ 2026-11-14 修：★ 本地文件同步成 Notion 基线的镜像 ★】★★★ ★
+      // ★ ★★ 起因：★ 本地文件与 Notion 基线【分叉】（★ 实测 69 vs 72 ★）★★ ★
+      // ★ ★★ 危害：★ Notion 读取失败时会【降级用本地文件】★ ★
+      // ★ ★★   → ★ 那 3 条缺失的条目会被当成【新建】★ → ★ 重复创建 ★★★ ★
+      // ★ ★★ 修法：★ 读到 Notion 基线后【立刻落一份到本地文件】★★ ★
+      // ★ ★★   ⇒ ★ 本地文件永远是最新的 Notion 镜像 ★ ⇒ ★ 降级也不会拿到旧数据 ★★★ ★
+      // ★ ★★ 注意：★ 这次写入不改变任何同步语义 ★（★ 本地文件只是兜底缓存 ★）★★
+      try {
+        C.saveBaseline(cfg.baselineFile, fromNotion);
+      } catch (e) {
+        log("  → 本地基线镜像写入失败（★ 不影响同步 ★）：" + String(e.message).slice(0, 60));
+      }
       return fromNotion;
     }
   } catch (e) {
@@ -2671,7 +2685,14 @@ async function main() {
   {
     const liveIds = new Set();
     for (const t of todoCtx.tasks) liveIds.add(t.id);
-    const pruned = C.pruneBaseline(baseline, liveIds, Date.now());
+    // ★ ★★ 2026-11-14 修（★ P0 ★）：★ 把 Notion 侧存活页集合传进去 ★
+    // ★ ★★ 原因：★ prune 原来只按 u（最后配对时间）判僵尸 ★
+    // ★ ★★   → ★ 长故障恢复后 u 停在 11.5 小时前 ★ → ★ 先把「To Do 已删、Notion 页还在」的 ★
+    // ★ ★★   → ★ 【删除判据的证据】清掉 ★ → ★ markMissing 拿不到 ★ → ★ 删除同步永久失效 ★★★
+    // ★ ★★ 口径统一：★ Notion 页还在 ⇒ 条目必须留到删除判据处理完 ★★★
+    const livePageIds = new Set();
+    for (const p of (notionData.all || [])) if (p && p.id) livePageIds.add(p.id);
+    const pruned = C.pruneBaseline(baseline, liveIds, Date.now(), livePageIds);
     if (pruned > 0) {
       log("  → 清理基线僵尸条目：" + pruned + " 条");
     }
