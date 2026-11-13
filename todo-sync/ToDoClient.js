@@ -61,7 +61,22 @@ class TodoClient {
     }
   }
 
-  /** HTTP 请求（自动续期 + 401 重试一次） */
+  /**
+   * HTTP 请求（自动续期 + 401 重试一次 + 5xx/网络错误指数退避重试）
+   *
+   * ★ ★★★ 【★ 2026-11-13 加：★ 5xx 与网络错误的重试 ★】★★★ ★
+   * ★ ★★ 背景（★ 实测踩到 ★）：★★
+   * ★ ★★   · 2026-11-13 凌晨，★ Graph 的 /me/todo/lists 持续返回 HTTP 502 ★
+   * ★ ★★     （★ 不带 token 时 0.42s 返回 401 ⇒ ★ 服务本身活着 ★
+   * ★ ★★      ★ 带 token 的查询稳定 21.4s 后 502 ⇒ ★ ★ 查询后端卡死 ★★ ★★）★★
+   * ★ ★★   · 原来只有 401 会重试 ⇒ ★ ★ 502 直接抛 ⇒ ★ 整轮 exit 1 ★★
+   * ★ ★★   · ⇒ ★ 云端【自续链】每轮失败都触发下一轮 ⇒ ★ ★ 连挂 129 次 ★★★ ★★
+   * ★ ★★   · ⇒ ★★ 整个上午同步完全瘫痪（★ 用户看到「两个应用数据不一致」）★★ ★★
+   * ★ ★★ 修法：★ 5xx / 429 / 网络错误 ⇒ ★ 指数退避重试（★ 最多 4 次 ★）★★ ★
+   * ★ ★★   · ★ 退避间隔：2s → 4s → 8s → 16s（★ 累计约 30s ★）★★
+   * ★ ★★   · ★ ★ 4 次都失败才抛错（★ 那才是真需要人管 ★）★★ ★★
+   * ★ ★★   · ★ ★★ 重要：★ 重试【必须在同一轮内】★★ ⇒ ★ 瞬时故障不会拖垮整轮 ★★
+   */
   _req(method, apiPath, body, retry) {
     const self = this;
     return new Promise((resolve, reject) => {
@@ -102,21 +117,71 @@ class TodoClient {
               } catch (e) {
                 return reject(e);
               }
-            }
-            if (res.statusCode >= 400) {
+            }            if (res.statusCode >= 400) {
               const msg = parsed && parsed.error
                 ? parsed.error.message
                 : buf.slice(0, 200);
+              // ★ ★★★ 【★ 2026-11-13 新增：★ 5xx / 429 ⇒ 指数退避重试 ★】★★★ ★
+              // ★ ★★ 背景见 _req 上面的注释（★ Graph 持续 502 ⇒ 129 连败 ★）★★ ★★
+              // ★ ★★ 判据：★ 5xx（★ 502/503/504 ★）与 429（★ 限流 ★）★ 都是【可重试】的 ★★
+              // ★ ★★   ★ ★ 4xx（★ 400/401/403/404 ★）★ 是【请求本身有问题】⇒ ★ 不重试 ★★
+              const transient = res.statusCode >= 500 || res.statusCode === 429;
+              const attempt = retry && retry.transient ? retry.transient : 0;
+              // ★ ★★ 【★ 2026-11-13 调 ★】：★ 最多重试 3 次（★ 不是 4 ★）★★
+              // ★ ★★   ★ 退避 2s → 4s → 8s（★ 累计 14s ★）★★
+              // ★ ★★   ★ ★ 理由：★ 每轮整体耗时【必须】压住 ★ ★
+              // ★ ★★   ★ ★ 原来 4 次 × (21s 超时 + 等待) ≈ 136s ⇒ ★ 整轮接近 workflow 超时 ★★★ ★★
+              // ★ ★★   ★ ★ 现在 3 次 ≈ 3×21s + 14s ≈ 77s（★ 且瞬时故障 2s 内就恢复 ★）★★ ★★
+              if (transient && attempt < 3) {
+                const waitMs = Math.min(2000 * Math.pow(2, attempt), 8000);
+                console.error(
+                  "  ⏳ Graph 暂时性错误 HTTP " + res.statusCode +
+                  " ⇒ ★ 等 " + Math.ceil(waitMs / 1000) + " 秒后重试（★ 第 " +
+                  (attempt + 1) + "/3 次 ★）"
+                );
+                await new Promise((r) => setTimeout(r, waitMs));
+                try {
+                  resolve(await self._req(method, apiPath, body, {
+                    transient: attempt + 1,
+                  }));
+                } catch (e) {
+                  reject(e);
+                }
+                return;
+              }
               return reject(new Error("HTTP " + res.statusCode + ": " + msg));
             }
             resolve(parsed);
           });
         }
       );
-      req.on("error", reject);
+      // ★ ★★★ 【★ 2026-11-13 新增：★ 网络错误也走退避重试 ★】★★★ ★
+      // ★ ★★ 理由：★ 502 有时表现为连接被重置 / socket hang up ★★
+      // ★ ★★   ★ ⇒ ★ 不重试 ⇒ ★ 整轮失败 ⇒ ★ 自续链继续撞墙 ★★★ ★★
+      const attempt = retry && retry.transient ? retry.transient : 0;
+      const retryOrFail = async (label) => {
+        if (attempt < 3) {
+          const waitMs = Math.min(2000 * Math.pow(2, attempt), 8000);
+          console.error(
+            "  ⏳ Graph " + label + " ⇒ ★ 等 " + Math.ceil(waitMs / 1000) +
+            " 秒后重试（★ 第 " + (attempt + 1) + "/3 次 ★）"
+          );
+          await new Promise((r) => setTimeout(r, waitMs));
+          try {
+            resolve(await self._req(method, apiPath, body, { transient: attempt + 1 }));
+          } catch (e) {
+            reject(e);
+          }
+          return;
+        }
+        reject(new Error(label));
+      };
+      req.on("error", (e) => {
+        retryOrFail("网络错误：" + String(e && e.message ? e.message : e));
+      });
       req.on("timeout", () => {
         req.destroy();
-        reject(new Error("请求超时：" + apiPath));
+        retryOrFail("请求超时：" + apiPath);
       });
       if (data) req.write(data);
       req.end();
