@@ -186,24 +186,45 @@ if (!TOKEN) {
 // API
 // ─────────────────────────────────────────────
 async function api(p, method, body, version) {
-  const r = await fetch("https://api.notion.com/v1" + p, {
-    method: method || "POST",
-    headers: {
-      Authorization: "Bearer " + TOKEN,
-      "Notion-Version": version || "2022-06-28",
-      "Content-Type": "application/json",
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const txt = await r.text();
-  let j;
-  try { j = JSON.parse(txt); } catch (e) { j = { raw: txt.slice(0, 160) }; }
-  if (!r.ok) {
-    const err = new Error(String(j.message || j.raw || r.status));
-    err.status = r.status;
-    throw err;
+  // ★ 2026-11-27 新增：429 限流自动重试（指数退避 + 尊重 Retry-After）★
+  // ★ 起因：To Do 同步升到 1 分钟后吃满 Notion API 速率，★
+  // ★       本脚本（每天几次）查询时被 429 掐断 → 6 个待修只修了 3 个 ★★
+  const MAX_RETRY = 4;
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetch("https://api.notion.com/v1" + p, {
+      method: method || "POST",
+      headers: {
+        Authorization: "Bearer " + TOKEN,
+        "Notion-Version": version || "2022-06-28",
+        "Content-Type": "application/json",
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const txt = await r.text();
+    let j;
+    try { j = JSON.parse(txt); } catch (e) { j = { raw: txt.slice(0, 160) }; }
+    if (!r.ok) {
+      const is429 = r.status === 429 || /rate.?limit/i.test(String(j.message || j.raw || ""));
+      if (is429 && attempt < MAX_RETRY) {
+        const rh = r.headers && r.headers.get ? r.headers.get("retry-after") : null;
+        let waitMs;
+        if (rh) {
+          const sec = Number(rh);
+          waitMs = (isNaN(sec) ? new Date(rh).getTime() - Date.now() : sec * 1000) || 1000;
+        } else {
+          waitMs = Math.min(1000 * Math.pow(2, attempt), 16000);
+        }
+        waitMs = Math.max(500, Math.min(waitMs, 30000));
+        console.log("  [限流] " + p + " 第 " + (attempt + 1) + " 次 429，等待 " + Math.round(waitMs / 1000) + "s 重试…");
+        await new Promise((res) => setTimeout(res, waitMs));
+        continue;
+      }
+      const err = new Error(String(j.message || j.raw || r.status));
+      err.status = r.status;
+      throw err;
+    }
+    return j;
   }
-  return j;
 }
 
 async function queryAll() {
