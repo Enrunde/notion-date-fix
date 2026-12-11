@@ -1,30 +1,35 @@
 name: Notion 重复任务日期自动修正
 
-# ★★★ 2026-12-11 改造：自续链驱动，根治 GitHub cron 延迟 ★★★
+# ★★★ 2026-12-11 最终版：时段 cron 唤醒，白天零 run，修完即停 ★★★
 #
-# 【为什么要改】
-#   原 cron 设北京时间 01:10 / 03:10 / 05:10，但 GitHub Actions 的 schedule
-#   在高峰期会延迟数小时（实测计划凌晨 → 实际下午 16:31，且逐日累积漂移），
-#   导致中午看时日期还没被修正，等到下午改已经晚了。
+# 【演进过程】
+#   ① 原设计：cron 固定北京时间 01:10/03:10/05:10 → GitHub 延迟 13-15 小时 → 下午才修
+#   ② 中间版：全天每分钟自续链 → 能准时，但一天 1440 条无用 run（空转）
+#   ③ 最终版：只在【凌晨时段】用高频 cron 唤醒 → 白天零 run，窗口内才工作
 #
-# 【新机制】
-#   ★ 自续链：每分钟自触发（用 secrets.GH_PAT，GITHUB_TOKEN 不会创建新 run）
-#   ★ 执行时刻由脚本内控：date-fix-window.js 用【北京时间】判断
-#     - 窗口内(北京 00:30-06:00)：执行修正，sleep 180 秒再续
-#     - 窗口外：跳过修正，sleep 55 秒再续（链条全天活着，到点自动进窗口）
-#   ★ 不再依赖 GitHub cron 的触发时刻 ⇒ 彻底不受 schedule 延迟影响
-#   ★ cron */15 仅作兜底（链条断了 15 分钟内自动接上）
+# 【为什么时段高频 cron 可行】
+#   ★ 固定时刻 cron（如 01:10）会被 GitHub 延迟十几小时；
+#   ★ 但高频 cron（*/15）实测只延迟 1-2 分钟（见 todo-sync 历史）。
+#      ⇒ 用 `*/15 16-21 * * *`（UTC 16:00-21:45 = 北京 00:00-05:45）覆盖整个窗口
 #
-# 【分工不变】
-#   · 带提醒时刻的任务 → Notion 侧 → 本脚本管
-#   · 纯日期 + 已被 To Do 接管 → 同步脚本管 → 本脚本跳过
+# 【执行逻辑】（date-fix-window.js 用北京时间判断，双重保险）
+#   · 窗口内(北京 00:30-06:00)：执行修正（幂等，修完当天不再有 run 直到次日窗口）
+#   · 窗口外：脚本判定后秒退，不做任何修正、不续链 ⇒ 白天零 run
 #
-# 【暂停开关】仓库变量 SYNC_PAUSED=true → 跳过修正，但链条保持活着（开关一开就能恢复）
+# 【不用自续链的原因】用户明确"修完就不需要一直扫描"
+#   → 全天自续链虽免费(public仓)但堆 1440 条无用日志，改为时段 cron 精准唤醒。
+#   → GH_PAT 令牌保留在仓库备用，本 workflow 不再依赖它。
+#
+# 【分工不变】带提醒时刻→Notion侧→本脚本管；纯日期+ToDo接管→同步脚本管→本脚本跳过
+# 【暂停开关】vars.SYNC_PAUSED=true → 跳过修正
+#
+# 【回滚】见 ~/.workbuddy/tools/backups/notion-date-fix.yml.before-20261211
 
 on:
+  # UTC 16:00-21:45 每15分钟 = 北京时间 00:00-05:45，覆盖 00:30-06:00 修正窗口
   schedule:
-    - cron: "*/15 * * * *"   # 兜底：链条断了 15 分钟内接上
-  workflow_dispatch:         # 手动 / 自续链触发
+    - cron: "*/15 16-21 * * *"
+  workflow_dispatch:   # 手动补跑 / 调试
 
 permissions:
   contents: write
@@ -53,9 +58,8 @@ jobs:
           OUT=$(node date-fix-window.js)
           echo "$OUT"
           echo "run=$(echo "$OUT" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).run')" >> "$GITHUB_OUTPUT"
-          echo "gap=$(echo "$OUT" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).sleepSeconds')" >> "$GITHUB_OUTPUT"
 
-      - name: 修正 Notion 重复任务日期（仅凌晨窗口）
+      - name: 修正 Notion 重复任务日期（仅凌晨窗口内）
         if: steps.win.outputs.run == 'true' && vars.SYNC_PAUSED != 'true'
         env:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
@@ -75,28 +79,7 @@ jobs:
             git push
           fi
 
-      # ★★★ 自续链：无论成败都续上（失败断链是 11-09 事故的直接原因）★★★
-      - name: 按窗口节奏休眠
+      - name: 收尾说明
         if: always()
-        run: sleep ${{ steps.win.outputs.gap || 55 }}
-
-      - name: 触发下一轮（自续链）
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          echo "→ 触发下一轮…"
-          CODE=$(curl -s -o /tmp/disp.out -w "%{http_code}" -X POST \
-            -H "Authorization: token $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Content-Type: application/json" \
-            -d '{"ref":"main"}' \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/notion-date-fix.yml/dispatches")
-          echo "→ GitHub 响应: HTTP $CODE"
-          if [ "$CODE" = "204" ] || [ "$CODE" = "200" ]; then
-            echo "✔ 链条已续上"
-          else
-            echo "⚠ 触发失败 HTTP $CODE："
-            cat /tmp/disp.out || true
-            echo "★ 15 分钟后的 cron 会兜底重试 ★"
-          fi
+          echo "本轮结束。窗口内才修正，窗口外秒退；无自续链、白天零 run。"
