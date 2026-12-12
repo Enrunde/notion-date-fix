@@ -2664,6 +2664,18 @@ async function main() {
 
   applyCloudEnv(cfg);
 
+  // ★★★ 2026-12-12：搭自续链便车做【日期修正】★★★
+  //   GitHub schedule cron 会被延迟/丢弃十几小时（凌晨01:10→下午16:31），不可靠；
+  //   本 workflow 的 dispatch 自续链每5-6分钟准时跑，是唯一可靠的钟。
+  //   hook 内部用北京时间判断：只在 00:30-06:00 窗口执行，窗口外零操作。
+  //   全程 try/catch 隔离，日期修正出错绝不影响主同步。
+  try {
+    const dateFixHook = require("../date-fix-hook.js");
+    dateFixHook.hook();
+  } catch (e) {
+    console.log("[date-fix-hook] 跳过：" + (e && e.message ? e.message : String(e)));
+  }
+
   // ═══ 读基线（★ 优先从 Notion 读，★ 保证本地/云端一致 ★）═══
   const baseline = await loadBaselineSmart();
 
