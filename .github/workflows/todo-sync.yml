@@ -126,18 +126,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           echo "→ 触发下一次同步…"
-          CODE=$(curl -s -o /tmp/disp.out -w "%{http_code}" -X POST \
-            -H "Authorization: token $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Content-Type: application/json" \
-            -d '{"ref":"main"}' \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/todo-sync.yml/dispatches")
-          echo "→ GitHub 响应: HTTP $CODE"
-          if [ "$CODE" = "204" ] || [ "$CODE" = "200" ]; then
-            echo "✔ 链条已续上（★ 约 1 分钟后自动再跑 ★）"
-          else
-            echo "⚠ 触发失败 HTTP $CODE："
-            cat /tmp/disp.out || true
-            echo ""
-            echo "★ 不影响本次同步结果 ★，★ 15 分钟后的 cron 会兜底 ★"
+          # ★★★ 2026-12-16 改：失败必重试（最多3次，间隔10秒）★★★
+          #   血泪教训：12-15 UTC 11:33 这步返回 HTTP 500（GitHub 偶发），
+          #   旧版只打印警告就结束 → 自续链断了 9 小时 → 错过整个凌晨窗口 → 日期没修。
+          #   cron 兜底实测不可靠（GitHub schedule 会延迟/丢弃）⇒ 必须在这里重试自救。
+          CODE=""
+          for TRY in 1 2 3; do
+            CODE=$(curl -s -o /tmp/disp.out -w "%{http_code}" -X POST \
+              -H "Authorization: token $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              -d '{"ref":"main"}' \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/todo-sync.yml/dispatches")
+            echo "→ 第 $TRY 次触发响应: HTTP $CODE"
+            if [ "$CODE" = "204" ] || [ "$CODE" = "200" ]; then
+              echo "✔ 链条已续上"
+              break
+            fi
+            cat /tmp/disp.out 2>/dev/null || true
+            if [ "$TRY" -lt 3 ]; then sleep 10; fi
+          done
+          if [ "$CODE" != "204" ] && [ "$CODE" != "200" ]; then
+            echo "⚠ 3 次触发均失败（最后 HTTP $CODE）⇒ 链条可能断，等 cron 兜底"
+            echo "★ 不影响本次同步结果 ★"
           fi

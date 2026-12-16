@@ -26,10 +26,10 @@ name: Notion 重复任务日期自动修正
 # 【回滚】见 ~/.workbuddy/tools/backups/notion-date-fix.yml.before-20261211
 
 on:
-  # UTC 16:00-21:45 每15分钟 = 北京时间 00:00-05:45，覆盖 00:30-06:00 修正窗口
-  schedule:
-    - cron: "*/15 16-21 * * *"
-  workflow_dispatch:   # 手动补跑 / 调试
+  # ★ 2026-12-12：去掉 cron（GitHub schedule 实测会延迟/丢弃十几小时，不可靠）
+  # ★ 日常修正已挂到 todo-sync 自续链（每5-6分钟准时跑），窗口内自动执行
+  # ★ 本 workflow 只保留手动触发，供应急补跑 / 调试
+  workflow_dispatch:
 
 permissions:
   contents: write
