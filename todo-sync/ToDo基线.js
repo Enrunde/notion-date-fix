@@ -219,14 +219,9 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
       } catch (e) { /* 旧内容解析失败 → 全量重建 */ }
     }
 
-    // ★ 真删全部旧块（★ 不用 PATCH archived，实测不生效 ★）
-    for (const b of existingKids) {
-      try {
-        await api("/blocks/" + b.id, "DELETE", null, token);
-      } catch (e) {
-        // ★ 删除失败不致命，写后校验会兜住 ★
-      }
-    }
+    // ★ ★★★★ 【★ 2026-12-27：★ 原子替换 = 先追加新块 → 严格校验 → 再删旧块 ★】★★★★
+    // ★ 原来先删后写：中途 429/网络失败 → 页面留半截碎片 → 基线全废且无法自愈 ★
+    // ★ 现在任何时刻页面上至少有一份完整基线；新内容不完整时旧块原封不动 ★
     for (let i = 0; i < blocks.length; i += 80) {
       await api(
         "/blocks/" + pageId + "/children",
@@ -234,6 +229,18 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
         { children: blocks.slice(i, i + 80) },
         token
       );
+    }
+    const afterTxt = await readPageText(api, pageId, token);
+    if (!afterTxt.includes(payload)) {
+      throw new Error("基线追加后校验失败：新内容不完整，旧块已保留（未删除）");
+    }
+    // ★ 校验通过 → 真删全部旧块（★ 不用 PATCH archived，实测不生效 ★）
+    for (const b of existingKids) {
+      try {
+        await api("/blocks/" + b.id, "DELETE", null, token);
+      } catch (e) {
+        // ★ 删除失败不致命：下次写入会重新择优并归档残留 ★
+      }
     }
   } else {
     const created = await api(
