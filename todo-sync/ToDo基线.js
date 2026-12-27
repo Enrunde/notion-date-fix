@@ -230,6 +230,8 @@ async function loadBaselineFromNotion(api, dsId, token) {
       if (title !== BASELINE_PAGE_TITLE) continue;
 
       // ★ 基线可能分成多个 code 块（★ Notion rich_text 单段上限 2000 ★）→ 拼接 ★
+      // ★ ★★ 2026-12-27：★ txt 要在 try 外可见，★ catch 里的碎片容错要用 ★★
+      let txt = "";
       const parts = [];
       let cursor = null;
       do {
@@ -249,7 +251,7 @@ async function loadBaselineFromNotion(api, dsId, token) {
       } while (cursor);
 
       if (!parts.length) continue;
-      const txt = parts.join("");
+      txt = parts.join("");
       try {
         return JSON.parse(txt);
       } catch (e) {
@@ -261,21 +263,11 @@ async function loadBaselineFromNotion(api, dsId, token) {
         // ★ ★★
         // ★ ★★ 修法：★ 逐块试拼（★ 找出能解析的那一段 ★）★★
         // ★ ★★ ★ 内容是「完整JSON + 完整JSON」★ → ★ 找到第二个 { 的位置 → ★ 取后面那段 ★★
-        const idx = txt.indexOf("{", 1);
-        if (idx > 0) {
-          const tail = txt.slice(idx);
-          try {
-            const obj = JSON.parse(tail);
-            console.error("  [warn] 基线内容有重复（★ 已截取后半段 ★）★ " +
-              Object.keys(obj).length + " 条");
-            return obj;
-          } catch (e2) { /* 继续试 */ }
-        }
-        // ★ ★★ 【★ 2026-12-27：★ 碎片容错 ★】★★
-        // ★ 旧块残留导致新旧碎片交错时，最后一份完整 JSON 通常在尾部
-        // ★ 从后往前试最近 50 个 '{' 起点，要求 ≥10 条才算有效基线（防 '{}' 误命中）
-        let pos = txt.lastIndexOf("{");
-        for (let k = 0; k < 50 && pos >= 0; k++) {
+        // ★ ★★ 【★ 2026-12-27：★ 碎片容错（兼容旧「内容重复」容错）★★ ★
+        // ★ 旧块残留导致新旧碎片交错时，最后一份完整 JSON 在尾部
+        // ★ 从第二个 '{' 起逐个试起点，第一个能解析且 ≥10 条的就是最完整的尾部 JSON
+        let pos = txt.indexOf("{", 1);
+        for (let k = 0; k < 10000 && pos >= 0; k++) {
           try {
             const obj = JSON.parse(txt.slice(pos));
             if (obj && Object.keys(obj).length >= 10) {
@@ -283,8 +275,8 @@ async function loadBaselineFromNotion(api, dsId, token) {
                 Object.keys(obj).length + " 条");
               return obj;
             }
-          } catch (e2) { /* 继续往前试 */ }
-          pos = txt.lastIndexOf("{", pos - 1);
+          } catch (e2) { /* 继续往后试 */ }
+          pos = txt.indexOf("{", pos + 1);
         }
         /* ★ 这一页解析失败 → 继续找下一页 ★ */
       }
