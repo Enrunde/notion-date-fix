@@ -92,6 +92,7 @@ function setBaseline(baseline, key, notionVals, todoVals, meta) {
 async function getBaselinePages(api, dsId, token) {
   const q = await api("/data_sources/" + dsId + "/query", "POST", { page_size: 100 }, token);
   const ids = [];
+  console.error("  [diag] 基线库查询返回 " + (q.results || []).length + " 条 / has_more=" + q.has_more);
   for (const p of q.results || []) {
     const pr = p.properties || {};
     let title = "";
@@ -278,6 +279,7 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
 async function loadBaselineFromNotion(api, dsId, token) {
   try {
     const pageIds = await getBaselinePages(api, dsId, token);
+    console.error("  [diag] 基线候选页 " + pageIds.length + " 个：" + pageIds.join(","));
     let best = null;
     for (const pid of pageIds) {
       // ★ 基线可能分成多个 code 块（★ Notion rich_text 单段上限 2000 ★）→ 拼接 ★
@@ -305,6 +307,7 @@ async function loadBaselineFromNotion(api, dsId, token) {
       txt = parts.join("");
       try {
         const obj0 = JSON.parse(txt);
+        console.error("  [diag] 基线页 " + pid + " 解析成功 " + Object.keys(obj0).length + " 条 / 字符 " + txt.length);
         if (!best || Object.keys(obj0).length > Object.keys(best).length) best = obj0;
       } catch (e) {
         // ★ ★★★★ 【★ 2026-11-10 加：★ 内容重复时的容错 ★】★★★ ★
@@ -337,7 +340,7 @@ async function loadBaselineFromNotion(api, dsId, token) {
     return best;
   } catch (e) {
     // ★ 读不到就用文件版的 ★
-    console.error("  [warn] 从 Notion 读基线失败：" + String(e.message).slice(0, 80));
+    console.error("  [warn] 从 Notion 读基线失败：" + String(e.message).slice(0, 300));
   }
   return null;
 }
