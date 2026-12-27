@@ -157,7 +157,30 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
       .filter((b) => b.type === "code")
       .map((b) => ((b.code.rich_text || []).map((x) => x.plain_text || "").join("")))
       .join("");
-    if (oldTxt === payload) return pageId;
+    // ★ ★★ 【★ 2026-12-27：★ 实质内容不变且 u 新鲜 → 不写 ★】★★
+    // ★ 每轮 setBaseline 都会刷新 u ⇒ 若按整串比对则每轮都会全删全写 100+ 块（≈200 次 API）⇒ 必撞 429 ★
+    // ★ 判据：忽略 u 比对 n/t/nt/tt；u 距今 < 30 分钟即视为新鲜（熔断阈值 1 小时）★★
+    if (oldTxt) {
+      try {
+        const existed = JSON.parse(oldTxt);
+        const core = (o) => {
+          const out = {};
+          for (const k of Object.keys(o || {})) {
+            const e = o[k] || {};
+            out[k] = { n: e.n, t: e.t, nt: e.nt, tt: e.tt };
+          }
+          return JSON.stringify(out);
+        };
+        let maxU = 0;
+        for (const k of Object.keys(existed || {})) {
+          const u = existed[k] && existed[k].u;
+          if (typeof u === "number" && u > maxU) maxU = u;
+        }
+        if (Date.now() - maxU < 30 * 60 * 1000 && core(existed) === core(clean)) {
+          return pageId;
+        }
+      } catch (e) { /* 旧内容解析失败 → 全量重建 */ }
+    }
 
     // ★ 真删全部旧块（★ 不用 PATCH archived，实测不生效 ★）
     for (const b of existingKids) {
