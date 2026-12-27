@@ -2664,20 +2664,19 @@ async function main() {
 
   applyCloudEnv(cfg);
 
-  // ★★★ 2026-12-12：搭自续链便车做【日期修正】★★★
-  //   GitHub schedule cron 会被延迟/丢弃十几小时（凌晨01:10→下午16:31），不可靠；
-  //   本 workflow 的 dispatch 自续链每5-6分钟准时跑，是唯一可靠的钟。
-  //   hook 内部用北京时间判断：只在 00:30-06:00 窗口执行，窗口外零操作。
-  //   全程 try/catch 隔离，日期修正出错绝不影响主同步。
-  try {
-    const dateFixHook = require("../date-fix-hook.js");
-    dateFixHook.hook();
-  } catch (e) {
-    console.log("[date-fix-hook] 跳过：" + (e && e.message ? e.message : String(e)));
-  }
-
   // ═══ 读基线（★ 优先从 Notion 读，★ 保证本地/云端一致 ★）═══
   const baseline = await loadBaselineSmart();
+
+  // ★ ★★★★ 【★ 2026-12-27：★ 空基线熔断（★ 保住 ToDo 勾选 ★）★★★★ ★
+  // ★ ★★ 根因：★ 基线读不出来时降级成 {} ⇒ merge3(base=null) 判「Notion 变了、ToDo 没变」★★
+  // ★ ★★   → ★ 无条件把 Notion 状态推送到 ToDo ⇒ ★ 用户在 ToDo 勾选完成又被还原 ★★
+  // ★ ★★ 修法：★ 基线 < 10 条时本轮【只读跳过】，绝不写任何任务任何字段 ★★
+  // ★ ★★       ★ 自续链（if: always()）照常续上 ⇒ 基线重建后自动恢复 ★★
+  if (!baseline || Object.keys(baseline).length < 10) {
+    log("⛔ 【基线损坏熔断】基线为 0 条 → 本轮跳过一切写入，防 ToDo 勾选被 Notion 覆盖");
+    log("   ⇒ 需重建 Notion 基线页（工具/重建基线.js --执行），重建后自动恢复");
+    return;
+  }
 
   // ★ ★★★ 【★ 2026-11-09 晚 新增：★ 读 Notion 库属性清单 ★】★★★ ★
   // ★ ★★ 目的：★ 库里没有的属性【绝不写】→ ★ 不会 400 → ★ 链条不会断 ★★★★
