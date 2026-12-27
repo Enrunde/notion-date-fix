@@ -135,22 +135,36 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
     code: { rich_text: [{ type: "text", text: { content: c } }], language: "json" },
   }));
 
+  // ★ ★★★★ 【★ 2026-12-27 修：★ 基线页块膨胀到 9200+ 的根治 ★】★★★★
+  // ★ ★★ 根因：★ 原来删旧块只读了 children?page_size=100 【第一页】★★
+  // ★ ★★   → ★ 旧块超过 100 个时，剩余旧块永不被删、新块继续追加 ★★
+  // ★ ★★   → ★ 新旧碎片交错 → JSON 无法解析 → loadBaselineSmart 降级拿到空基线 ★★
+  // ★ ★★   → ★ merge3(base=null) 无条件以 Notion 为准推送 ⇒ ★ ToDo 勾选完成被还原 ★★
+  // ★ ★★ 修法：★ ① 完整翻页取【全部】旧块真删 ② 内容没变就不写 ③ 写后回读校验 ★★
+  let existingKids = [];
   if (pageId) {
-    // ★ ★★ 清掉旧块 ★★
-    // ★ ★★★★ 【★ 2026-11-10 修（★ 「移了又回来」的真正根因 ★）：★★ ★★
-    // ★ ★★ ★ 原来用 PATCH {archived:true} 归档 ★★
-    // ★ ★★ ★ ★ 实测：★ 归档【不生效】★ → ★ Notion 读回来的块 archived 仍是 false ★★
-    // ★ ★★ ★ ★ → ★ 每轮都追加新块、旧块还在 ★★ → ★ 内容【重复两遍】★★
-    // ★ ★★ ★ ★ → ★ JSON 拼起来变成 }{ → ★ ★解析失败★★ → ★ 基线读不出来 ★★
-    // ★ ★★ ★ ★ → ★ loadBaselineSmart 退回【本地旧文件】→ ★ 裁决拿到【旧证据】★★
-    // ★ ★★ ★ ★ → ★ 判成「两边都没变」→ ★ 照旧搬回原列表 → ★ ★「移了又回来」★★★ ★★
-    // ★ ★★ ★ ★ ⇒ ★ 改用 DELETE（★ 真删 ★）★★
-    const kids = await api("/blocks/" + pageId + "/children?page_size=100", "GET", null, token);
-    for (const b of kids.results || []) {
+    let cursor = null;
+    do {
+      const url = "/blocks/" + pageId + "/children?page_size=100" +
+        (cursor ? "&start_cursor=" + cursor : "");
+      const k = await api(url, "GET", null, token);
+      existingKids = existingKids.concat(k.results || []);
+      cursor = k.has_more ? k.next_cursor : null;
+    } while (cursor);
+
+    // ★ 内容一致 → 直接返回（★ 平时 0 次写入，不再刷 429 ★）
+    const oldTxt = existingKids
+      .filter((b) => b.type === "code")
+      .map((b) => ((b.code.rich_text || []).map((x) => x.plain_text || "").join("")))
+      .join("");
+    if (oldTxt === payload) return pageId;
+
+    // ★ 真删全部旧块（★ 不用 PATCH archived，实测不生效 ★）
+    for (const b of existingKids) {
       try {
         await api("/blocks/" + b.id, "DELETE", null, token);
       } catch (e) {
-        // ★ 删除失败不致命（★ 大概率是已被 Notion 自动清理 ★）
+        // ★ 删除失败不致命，写后校验会兜住 ★
       }
     }
     for (let i = 0; i < blocks.length; i += 80) {
@@ -186,6 +200,15 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
         token
       );
     }
+  }
+  // ★ ★★ 【★ 2026-12-27：★ 写后回读校验 ★】★★
+  // ★ 禁止静默写坏基线（坏基线 = merge3(base=null) = ToDo 勾选被覆盖）
+  const check = await loadBaselineFromNotion(api, dsId, token);
+  if (!check || Object.keys(check).length !== Object.keys(clean).length) {
+    throw new Error(
+      "基线写后校验失败：期望 " + Object.keys(clean).length +
+      " 条，读回 " + (check ? Object.keys(check).length : "解析失败") + " 条"
+    );
   }
   return pageId;
 }
@@ -247,6 +270,21 @@ async function loadBaselineFromNotion(api, dsId, token) {
               Object.keys(obj).length + " 条");
             return obj;
           } catch (e2) { /* 继续试 */ }
+        }
+        // ★ ★★ 【★ 2026-12-27：★ 碎片容错 ★】★★
+        // ★ 旧块残留导致新旧碎片交错时，最后一份完整 JSON 通常在尾部
+        // ★ 从后往前试最近 50 个 '{' 起点，要求 ≥10 条才算有效基线（防 '{}' 误命中）
+        let pos = txt.lastIndexOf("{");
+        for (let k = 0; k < 50 && pos >= 0; k++) {
+          try {
+            const obj = JSON.parse(txt.slice(pos));
+            if (obj && Object.keys(obj).length >= 10) {
+              console.error("  [warn] 基线尾部碎片容错（★ 取最后一段 ★）★ " +
+                Object.keys(obj).length + " 条");
+              return obj;
+            }
+          } catch (e2) { /* 继续往前试 */ }
+          pos = txt.lastIndexOf("{", pos - 1);
         }
         /* ★ 这一页解析失败 → 继续找下一页 ★ */
       }
