@@ -88,6 +88,41 @@ function setBaseline(baseline, key, notionVals, todoVals, meta) {
 // ★ 二、Notion 版（★ 本地和云端都用这个 ★）
 // ════════════════════════════════════════════
 
+/** 找出所有同名基线页（★ 防止多页并存导致读到不同基线 ★） */
+async function getBaselinePages(api, dsId, token) {
+  const q = await api("/data_sources/" + dsId + "/query", "POST", { page_size: 100 }, token);
+  const ids = [];
+  for (const p of q.results || []) {
+    const pr = p.properties || {};
+    let title = "";
+    for (const k of Object.keys(pr)) {
+      if (pr[k].type === "title") {
+        title = (pr[k].title || []).map((x) => x.plain_text).join("");
+      }
+    }
+    if (title === BASELINE_PAGE_TITLE) ids.push(p.id);
+  }
+  return ids;
+}
+
+/** 完整翻页读一页的全部 code 块文本 */
+async function readPageText(api, pageId, token) {
+  const parts = [];
+  let cursor = null;
+  do {
+    const url = "/blocks/" + pageId + "/children?page_size=100" +
+      (cursor ? "&start_cursor=" + cursor : "");
+    const k = await api(url, "GET", null, token);
+    for (const b of k.results || []) {
+      if (b.type === "code") {
+        parts.push((b.code.rich_text || []).map((x) => x.plain_text || "").join(""));
+      }
+    }
+    cursor = k.has_more ? k.next_cursor : null;
+  } while (cursor);
+  return parts.join("");
+}
+
 /**
  * ★ 基线存进 Notion（★ 建成/更新一个特殊页面 ★）
  * @param {Object} baseline  基线对象
@@ -111,20 +146,21 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
     chunks.push(payload.slice(i, i + CHUNK));
   }
 
-  // ① 找已有页面
-  const q = await api("/data_sources/" + dsId + "/query", "POST", { page_size: 100 }, token);
-  let pageId = null;
-  for (const p of q.results || []) {
-    const pr = p.properties || {};
-    let title = "";
-    for (const k of Object.keys(pr)) {
-      if (pr[k].type === "title") {
-        title = (pr[k].title || []).map((x) => x.plain_text).join("");
-      }
+  // ① 找已有页面（★ 2026-12-27：若意外并存多页，选条目最多者并归档其余，防读到小基线 ★）
+  const pageIds = await getBaselinePages(api, dsId, token);
+  let pageId = pageIds[0] || null;
+  if (pageIds.length > 1) {
+    let best = -1;
+    for (const pid of pageIds) {
+      let cnt = -1;
+      try { cnt = Object.keys(JSON.parse(await readPageText(api, pid, token))).length; } catch (e) {}
+      if (cnt > best) { best = cnt; pageId = pid; }
     }
-    if (title === BASELINE_PAGE_TITLE) {
-      pageId = p.id;
-      break;
+    console.error("  [warn] 发现 " + pageIds.length + " 个同名基线页 → 保留 " + best + " 条那页，归档其余");
+    for (const pid of pageIds) {
+      if (pid !== pageId) {
+        try { await api("/pages/" + pid, "PATCH", { archived: true }, token); } catch (e) {}
+      }
     }
   }
 
@@ -241,25 +277,17 @@ async function saveBaselineToNotion(baseline, api, dsId, token) {
  */
 async function loadBaselineFromNotion(api, dsId, token) {
   try {
-    const q = await api("/data_sources/" + dsId + "/query", "POST", { page_size: 100 }, token);
-    for (const p of q.results || []) {
-      const pr = p.properties || {};
-      let title = "";
-      for (const k of Object.keys(pr)) {
-        if (pr[k].type === "title") {
-          title = (pr[k].title || []).map((x) => x.plain_text).join("");
-        }
-      }
-      if (title !== BASELINE_PAGE_TITLE) continue;
-
+    const pageIds = await getBaselinePages(api, dsId, token);
+    let best = null;
+    for (const pid of pageIds) {
       // ★ 基线可能分成多个 code 块（★ Notion rich_text 单段上限 2000 ★）→ 拼接 ★
-      // ★ ★★ 2026-12-27：★ txt 要在 try 外可见，★ catch 里的碎片容错要用 ★★
+      // ★ ★★ 2026-12-27：★ 遍历所有同名页，取条目最多者；txt 要在 catch 可见 ★★
       let txt = "";
       const parts = [];
       let cursor = null;
       do {
         const url =
-          "/blocks/" + p.id + "/children?page_size=100" +
+          "/blocks/" + pid + "/children?page_size=100" +
           (cursor ? "&start_cursor=" + cursor : "");
         const kids = await api(url, "GET", null, token);
         for (const b of kids.results || []) {
@@ -276,7 +304,8 @@ async function loadBaselineFromNotion(api, dsId, token) {
       if (!parts.length) continue;
       txt = parts.join("");
       try {
-        return JSON.parse(txt);
+        const obj0 = JSON.parse(txt);
+        if (!best || Object.keys(obj0).length > Object.keys(best).length) best = obj0;
       } catch (e) {
         // ★ ★★★★ 【★ 2026-11-10 加：★ 内容重复时的容错 ★】★★★ ★
         // ★ ★★ 根因（★ 实测踩到 ★）：★★
@@ -296,7 +325,8 @@ async function loadBaselineFromNotion(api, dsId, token) {
             if (obj && Object.keys(obj).length >= 10) {
               console.error("  [warn] 基线尾部碎片容错（★ 取最后一段 ★）★ " +
                 Object.keys(obj).length + " 条");
-              return obj;
+              if (!best || Object.keys(obj).length > Object.keys(best).length) best = obj;
+              break;
             }
           } catch (e2) { /* 继续往后试 */ }
           pos = txt.indexOf("{", pos + 1);
@@ -304,6 +334,7 @@ async function loadBaselineFromNotion(api, dsId, token) {
         /* ★ 这一页解析失败 → 继续找下一页 ★ */
       }
     }
+    return best;
   } catch (e) {
     // ★ 读不到就用文件版的 ★
     console.error("  [warn] 从 Notion 读基线失败：" + String(e.message).slice(0, 80));
